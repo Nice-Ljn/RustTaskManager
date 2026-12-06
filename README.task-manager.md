@@ -70,4 +70,11 @@ git status
 git log --oneline
 ```
 
-新建仓库暂未配置远程地址。添加远程地址和推送需使用自己的托管仓库。
+GitHub 远程仓库为 `Nice-Ljn/RustTaskManager`，远程名为 `origin`。获取远程记录和推送当前分支：
+
+```powershell
+git fetch origin
+git push origin main
+```
+
+本项目使用 MIT 许可证，见 [LICENSE](LICENSE)。

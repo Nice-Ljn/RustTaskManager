@@ -5,6 +5,7 @@
 !/.gitattributes
 !/AGENTS.md
 !/README.task-manager.md
+!/LICENSE
 !/Cargo.toml
 !/Cargo.lock
 !/build.rs
