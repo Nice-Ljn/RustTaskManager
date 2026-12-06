@@ -1,0 +1,1664 @@
+mod icons;
+mod performance;
+mod processes;
+mod settings;
+mod style;
+mod tables;
+#[cfg(test)]
+#[path = "../../tests/task-manager/ui.rs"]
+mod tests;
+mod tray;
+
+use std::cell::{Cell, OnceCell, RefCell};
+use std::collections::HashMap;
+use std::io;
+use std::mem::size_of;
+use std::ptr::{null, null_mut};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+
+use windows_sys::Win32::Foundation::*;
+use windows_sys::Win32::Graphics::Gdi::*;
+use windows_sys::Win32::System::Com::*;
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::SystemServices::{
+    SS_CENTERIMAGE, SS_ENDELLIPSIS, SS_NOPREFIX, SS_OWNERDRAW,
+};
+use windows_sys::Win32::UI::Controls::*;
+use windows_sys::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForSystem, GetDpiForWindow};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    EnableWindow, GetFocus, SetFocus, VK_ESCAPE, VK_F5,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::*;
+use windows_sys::core::{PCWSTR, w};
+
+use crate::actions;
+use crate::model::{Pressure, Process, ProcessId};
+use crate::panels::{Page, preferences::Preferences};
+use crate::sampler::{Rate, SNAPSHOT_READY, Sampler, Snapshot};
+use crate::win::{self, TITLE, wide};
+use style::Palette;
+
+const CLASS: PCWSTR = w!("RustTaskManagerWindow");
+const NAVIGATION: u16 = 100;
+const RUN: u16 = 101;
+const OPTIONS: u16 = 102;
+const SEARCH: u16 = 103;
+const END: u16 = 104;
+const EFFICIENCY: u16 = 105;
+const LIST: u16 = 106;
+const DEVICES: u16 = 107;
+const REFRESH: u16 = 108;
+const FAST: u16 = 109;
+const NORMAL: u16 = 110;
+const LOW: u16 = 111;
+const PAUSE: u16 = 112;
+const GROUP: u16 = 113;
+const TOPMOST: u16 = 114;
+const STATUS: u16 = 115;
+const SWITCH: u16 = 116;
+const LOCATION: u16 = 117;
+const PROPERTIES: u16 = 118;
+const ONLINE: u16 = 119;
+const DUMP: u16 = 120;
+const NORMS: u16 = 121;
+const GRAPH: u16 = 122;
+const COPY: u16 = 123;
+const DETAILS: u16 = 124;
+const DEVICE_HEADING: u16 = 125;
+const TABLE: u16 = 126;
+const EXPAND_ALL: u16 = 127;
+const COLLAPSE_ALL: u16 = 128;
+const RESOURCE_MONITOR: u16 = 129;
+const READ_DIAGNOSTICS: u16 = 130;
+const RESTART_EXPLORER: u16 = 131;
+const ACTION_DONE: u32 = WM_APP + 2;
+const MIN_CLIENT: (i32, i32) = (730, 490);
+
+const PICKER: u32 =
+    (LBS_NOTIFY | LBS_NOINTEGRALHEIGHT | LBS_OWNERDRAWFIXED | LBS_HASSTRINGS) as u32;
+const LABEL: u32 = SS_CENTERIMAGE | SS_ENDELLIPSIS | SS_NOPREFIX;
+
+#[derive(Clone, Copy)]
+struct Controls {
+    navigation: HWND,
+    run: HWND,
+    options: HWND,
+    search: HWND,
+    end: HWND,
+    list: HWND,
+    table: HWND,
+    devices: HWND,
+    graph: HWND,
+    details: HWND,
+    heading: HWND,
+    device_title: HWND,
+    status: HWND,
+    settings: settings::Controls,
+}
+
+impl Controls {
+    fn all(self) -> impl Iterator<Item = HWND> {
+        [
+            self.navigation,
+            self.run,
+            self.options,
+            self.search,
+            self.end,
+            self.list,
+            self.table,
+            self.devices,
+            self.graph,
+            self.details,
+            self.heading,
+            self.device_title,
+            self.status,
+        ]
+        .into_iter()
+        .chain(self.settings.all())
+    }
+}
+
+struct Layout {
+    rail: i32,
+    left: i32,
+    right: i32,
+    top: i32,
+    footer: i32,
+    search: RECT,
+    compact: bool,
+}
+
+impl Layout {
+    fn new(client: RECT, dpi: u32) -> Self {
+        let s = |value| scale(value, dpi);
+        let compact = client.right < s(940);
+        let rail = s(if compact { 132 } else { 148 });
+        let margin = s(if compact { 20 } else { 28 });
+        let left = rail + margin;
+        let right = client.right - margin;
+        let top = s(if client.bottom < s(550) { 20 } else { 28 });
+        Self {
+            rail,
+            left,
+            right,
+            top,
+            footer: client.bottom - s(42),
+            search: RECT {
+                left,
+                top: top + s(54),
+                right: left + (right - left).clamp(1, s(356)),
+                bottom: top + s(90),
+            },
+            compact,
+        }
+    }
+
+    fn table_top(&self, dpi: u32) -> i32 {
+        self.search.bottom + scale(20, dpi)
+    }
+
+    fn device_top(&self, dpi: u32) -> i32 {
+        self.top + scale(65, dpi)
+    }
+
+    fn content_panel(&self, page: Page, dpi: u32) -> RECT {
+        let top = if page.searchable() {
+            self.table_top(dpi)
+        } else {
+            self.device_top(dpi)
+        };
+        RECT {
+            left: self.left - scale(8, dpi),
+            right: self.right + scale(8, dpi),
+            top: top - scale(8, dpi),
+            bottom: self.footer - scale(5, dpi),
+        }
+    }
+}
+
+#[derive(Default)]
+struct State {
+    snapshot: Snapshot,
+    processes: processes::View,
+    performance: performance::View,
+    tables: tables::View,
+    page: Page,
+    preferences: Preferences,
+    priorities: HashMap<ProcessId, u32>,
+}
+
+struct App {
+    icons: RefCell<icons::Cache>,
+    elevated: bool,
+    diagnostics: RefCell<Option<crate::panels::startup::impact::Diagnostics>>,
+    diagnostic_failure: RefCell<Option<String>>,
+    diagnostic_prompt: RefCell<actions::diagnostics::PromptState>,
+    window: Cell<HWND>,
+    instance: HINSTANCE,
+    controls: OnceCell<Controls>,
+    sampler: OnceCell<Sampler>,
+    state: RefCell<State>,
+    previous_dpi: Cell<u32>,
+    palette: Cell<Palette>,
+    acrylic: Cell<bool>,
+    sync_search: Cell<bool>,
+    tray: tray::Tray,
+    font: Cell<HFONT>,
+    small_font: Cell<HFONT>,
+    strong_font: Cell<HFONT>,
+    heading_font: Cell<HFONT>,
+    device_font: Cell<HFONT>,
+    reading_font: Cell<HFONT>,
+    icon_font: Cell<HFONT>,
+    chevron_font: Cell<HFONT>,
+    job: RefCell<Option<JoinHandle<()>>>,
+    result: Arc<Mutex<Option<io::Result<Effect>>>>,
+}
+
+enum Effect {
+    Diagnostics(crate::panels::startup::impact::Diagnostics),
+    DiagnosticFailed(actions::diagnostics::ReadError),
+    Updated,
+    Efficiency(ProcessId, Option<u32>),
+    Dump(String),
+    Message(String),
+    Switched,
+    None,
+}
+
+impl App {
+    fn new(instance: HINSTANCE, preferences: Preferences) -> Self {
+        let mut state = State {
+            page: preferences.start_page,
+            preferences,
+            ..State::default()
+        };
+        state.processes.grouped = preferences.grouped;
+        state.tables.load_columns();
+        Self {
+            icons: RefCell::new(icons::Cache::default()),
+            elevated: actions::elevation::is_elevated().unwrap_or(false),
+            diagnostics: RefCell::new(None),
+            diagnostic_failure: RefCell::new(None),
+            diagnostic_prompt: RefCell::new(actions::diagnostics::PromptState::default()),
+            window: Cell::new(null_mut()),
+            instance,
+            controls: OnceCell::new(),
+            sampler: OnceCell::new(),
+            state: RefCell::new(state),
+            previous_dpi: Cell::new(0),
+            palette: Cell::new(Palette::new(preferences.theme)),
+            acrylic: Cell::new(false),
+            sync_search: Cell::new(false),
+            tray: tray::Tray::new(),
+            font: Cell::new(null_mut()),
+            small_font: Cell::new(null_mut()),
+            strong_font: Cell::new(null_mut()),
+            heading_font: Cell::new(null_mut()),
+            device_font: Cell::new(null_mut()),
+            reading_font: Cell::new(null_mut()),
+            icon_font: Cell::new(null_mut()),
+            chevron_font: Cell::new(null_mut()),
+            job: RefCell::new(None),
+            result: Arc::default(),
+        }
+    }
+
+    fn create(&self) -> io::Result<()> {
+        let navigation = self.child(w!("LISTBOX"), "", WS_TABSTOP | PICKER, 0, NAVIGATION)?;
+        let button = WS_TABSTOP | BS_OWNERDRAW as u32;
+        let end = self.child(w!("BUTTON"), "结束任务", button, 0, END)?;
+        let run = self.child(w!("BUTTON"), "运行新任务", button, 0, RUN)?;
+        let options = self.child(w!("BUTTON"), "更多选项", button, 0, OPTIONS)?;
+        let search = self.child(
+            w!("EDIT"),
+            "",
+            WS_TABSTOP | ES_AUTOHSCROLL as u32,
+            0,
+            SEARCH,
+        )?;
+        let list = self.child(
+            WC_LISTVIEWW,
+            "",
+            WS_TABSTOP | LVS_REPORT | LVS_OWNERDATA | LVS_SINGLESEL | LVS_SHOWSELALWAYS,
+            0,
+            LIST,
+        )?;
+        let table = self.child(
+            WC_LISTVIEWW,
+            "",
+            WS_TABSTOP | LVS_REPORT | LVS_OWNERDATA | LVS_SINGLESEL | LVS_SHOWSELALWAYS,
+            0,
+            TABLE,
+        )?;
+        let devices = self.child(
+            w!("LISTBOX"),
+            "",
+            WS_TABSTOP | WS_VSCROLL | PICKER,
+            0,
+            DEVICES,
+        )?;
+        let graph = self.child(performance::CLASS, "性能图表", WS_TABSTOP, 0, 0)?;
+        let details = self.child(w!("STATIC"), "", SS_OWNERDRAW, 0, DETAILS)?;
+        let heading = self.child(w!("STATIC"), "", LABEL, 0, 0)?;
+        let device_title = self.child(w!("STATIC"), "", SS_OWNERDRAW, 0, DEVICE_HEADING)?;
+        let status = self.child(w!("STATIC"), "正在采集系统数据…", LABEL, 0, STATUS)?;
+        let controls = Controls {
+            navigation,
+            run,
+            options,
+            search,
+            end,
+            list,
+            table,
+            devices,
+            graph,
+            details,
+            heading,
+            device_title,
+            status,
+            settings: settings::Controls::new(self)?,
+        };
+        let _ = self.controls.set(controls);
+        for page in Page::ALL {
+            send(
+                navigation,
+                LB_ADDSTRING,
+                0,
+                wide(page.nav_label()).as_ptr() as LPARAM,
+            );
+        }
+        send(search, EM_SETLIMITTEXT, 256, 0);
+        send(
+            search,
+            EM_SETCUEBANNER,
+            1,
+            w!("搜索进程名称或 PID") as LPARAM,
+        );
+        style::watch_search_focus(search);
+        processes::initialize(list, self.dpi());
+        tables::initialize(table);
+        self.update_fonts();
+        let preferences = self.state.borrow().preferences;
+        controls.settings.sync(preferences);
+        self.apply_palette();
+        self.set_topmost(preferences.topmost);
+        self.switch_page(preferences.start_page);
+        Ok(())
+    }
+
+    fn child(
+        &self,
+        class: PCWSTR,
+        title: &str,
+        style: u32,
+        extended: u32,
+        id: u16,
+    ) -> io::Result<HWND> {
+        let window = unsafe {
+            CreateWindowExW(
+                extended,
+                class,
+                wide(title).as_ptr(),
+                WS_CHILD | WS_VISIBLE | style,
+                0,
+                0,
+                1,
+                1,
+                self.window.get(),
+                usize::from(id) as HMENU,
+                self.instance,
+                null(),
+            )
+        };
+        if window.is_null() {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(window)
+        }
+    }
+
+    fn dpi(&self) -> u32 {
+        unsafe { GetDpiForWindow(self.window.get()) }.max(96)
+    }
+
+    fn update_fonts(&self) {
+        let Some(controls) = self.controls.get().copied() else {
+            return;
+        };
+        let dpi = self.dpi();
+        let previous_dpi = self.previous_dpi.replace(dpi);
+        if previous_dpi != 0 && previous_dpi != dpi {
+            processes::resize_columns(controls.list, previous_dpi, dpi);
+            tables::resize_columns(controls.table, previous_dpi, dpi);
+        }
+        let mut old = [null_mut(); 6];
+        for (previous, (slot, size, weight)) in old.iter_mut().zip([
+            (&self.font, 14, FW_NORMAL),
+            (&self.small_font, 12, FW_NORMAL),
+            (&self.strong_font, 14, FW_SEMIBOLD),
+            (&self.heading_font, 30, FW_SEMIBOLD),
+            (&self.device_font, 23, FW_SEMIBOLD),
+            (&self.reading_font, 18, FW_SEMIBOLD),
+        ]) {
+            *previous = slot.replace(create_font(size, weight as i32, dpi));
+        }
+        for window in controls.all() {
+            let chosen = if window == controls.heading {
+                self.heading_font.get()
+            } else if window == controls.status {
+                self.small_font.get()
+            } else {
+                self.font.get()
+            };
+            if !chosen.is_null() {
+                send(window, WM_SETFONT, chosen as usize, 1);
+            }
+        }
+        delete_fonts(old);
+        for (slot, size) in [(&self.icon_font, 16), (&self.chevron_font, 12)] {
+            let old_font = slot.replace(style::create_icon_font(dpi, size));
+            if !old_font.is_null() {
+                unsafe { DeleteObject(old_font) };
+            }
+        }
+        send(
+            controls.navigation,
+            LB_SETITEMHEIGHT,
+            0,
+            scale(42, dpi) as LPARAM,
+        );
+        send(
+            controls.devices,
+            LB_SETITEMHEIGHT,
+            0,
+            scale(performance::DEVICE_ROW_HEIGHT, dpi) as LPARAM,
+        );
+        processes::set_row_height(controls.list, dpi, true);
+        processes::set_row_height(controls.table, dpi, self.state.borrow().page == Page::Users);
+    }
+
+    fn client(&self) -> RECT {
+        let mut rect = RECT::default();
+        unsafe { GetClientRect(self.window.get(), &mut rect) };
+        rect
+    }
+
+    fn apply_palette(&self) {
+        let palette = Palette::new(self.state.borrow().preferences.theme);
+        self.palette.set(palette);
+        self.update_backdrop();
+        if let Some(c) = self.controls.get() {
+            for list in [c.list, c.table] {
+                send(list, LVM_SETBKCOLOR, 0, palette.surface as LPARAM);
+                send(list, LVM_SETTEXTBKCOLOR, 0, palette.surface as LPARAM);
+                send(list, LVM_SETTEXTCOLOR, 0, palette.text as LPARAM);
+            }
+        }
+        unsafe {
+            RedrawWindow(
+                self.window.get(),
+                null(),
+                null_mut(),
+                RDW_INVALIDATE | RDW_ALLCHILDREN,
+            );
+        }
+    }
+
+    fn update_backdrop(&self) {
+        self.acrylic.set(style::set_backdrop(
+            self.window.get(),
+            self.dpi(),
+            self.state.borrow().preferences.acrylic && !self.palette.get().high_contrast,
+            self.palette.get().dark,
+        ));
+    }
+
+    fn layout(&self) {
+        let Some(c) = self.controls.get().copied() else {
+            return;
+        };
+        let dpi = self.dpi();
+        let s = |value| scale(value, dpi);
+        let layout = Layout::new(self.client(), dpi);
+        let Layout {
+            rail,
+            left,
+            right,
+            top,
+            footer,
+            search,
+            compact,
+        } = layout;
+        let width = right - left;
+        let side_margin = s(12);
+        place(
+            c.navigation,
+            side_margin,
+            top,
+            rail - 2 * side_margin,
+            Page::ALL.len() as i32 * s(42),
+        );
+
+        let options = right - s(36);
+        let run = options - s(134);
+        let end = run - s(148);
+        place(c.heading, left, top - s(2), end - left - s(8), s(42));
+        place(c.end, end, top + s(2), s(140), s(36));
+        place(c.run, run, top + s(2), s(126), s(36));
+        place(c.options, options, top + s(2), s(36), s(36));
+        place(
+            c.search,
+            search.left + s(36),
+            search.top + s(9),
+            search.right - search.left - s(48),
+            s(19),
+        );
+        let table_top = layout.table_top(dpi);
+        place(c.list, left, table_top, width, footer - table_top - s(12));
+        place(c.table, left, table_top, width, footer - table_top - s(12));
+        c.settings.layout(&layout, dpi);
+
+        let device_top = layout.device_top(dpi);
+        let sidebar = s(if compact { 168 } else { 204 }).min(width / 3);
+        let plot_left = left + sidebar + s(if compact { 18 } else { 30 });
+        let plot_width = right - plot_left;
+        place(
+            c.devices,
+            left,
+            device_top,
+            sidebar,
+            footer - device_top - s(12),
+        );
+        place(c.device_title, plot_left, device_top, plot_width, s(34));
+        let plot_top = device_top + s(44);
+        let metrics_height = {
+            let state = self.state.borrow();
+            state
+                .performance
+                .metrics_height(&state.snapshot, plot_width, dpi)
+        };
+        let metrics_top = footer - s(12) - metrics_height;
+        place(
+            c.graph,
+            plot_left,
+            plot_top,
+            plot_width,
+            metrics_top - plot_top - s(20),
+        );
+        place(
+            c.details,
+            plot_left,
+            metrics_top,
+            plot_width,
+            metrics_height,
+        );
+        place(c.status, left, footer + s(7), width, s(26));
+        unsafe { InvalidateRect(self.window.get(), null(), 0) };
+    }
+
+    fn switch_page(&self, page: Page) {
+        let Some(c) = self.controls.get().copied() else {
+            return;
+        };
+        self.state.borrow_mut().page = page;
+        send(c.navigation, LB_SETCURSEL, page as usize, 0);
+        win::set_text(c.heading, page.title());
+        show(c.search, page.searchable());
+        show(c.list, page == Page::Processes);
+        show(c.table, page.uses_table());
+        show(c.run, page != Page::Settings);
+        c.settings.show(page == Page::Settings);
+        if page.searchable() {
+            let (cue, query) = {
+                let state = self.state.borrow();
+                let cue = match page {
+                    Page::Processes | Page::Details => "搜索进程名称或 PID",
+                    Page::History => "搜索应用名称",
+                    Page::Startup => "搜索启动应用",
+                    Page::Users => "搜索用户、会话或进程",
+                    Page::Services => "搜索服务名称、描述或 PID",
+                    _ => "",
+                };
+                let query = if page == Page::Processes {
+                    state.processes.search.clone()
+                } else {
+                    state.tables.search[page as usize].clone()
+                };
+                (cue, query)
+            };
+            self.sync_search.set(true);
+            win::set_text(c.search, &query);
+            self.sync_search.set(false);
+            send(c.search, EM_SETCUEBANNER, 1, wide(cue).as_ptr() as LPARAM);
+        }
+        tables::set_page(self, page);
+        if page == Page::Performance {
+            performance::refresh(self);
+        }
+        for window in [c.devices, c.graph, c.details, c.device_title] {
+            show(window, page == Page::Performance);
+        }
+        if let Some(sampler) = self.sampler.get() {
+            sampler.select_page(page);
+        }
+        self.button_state();
+        self.status();
+        self.layout();
+    }
+
+    fn update(&self) {
+        let Some(sampler) = self.sampler.get() else {
+            return;
+        };
+        let Some(mut snapshot) = sampler.snapshot() else {
+            return;
+        };
+        if let crate::panels::PanelData::Startup(entries) = &mut snapshot.panel
+            && let Some(diagnostics) = self.diagnostics.borrow().as_ref()
+        {
+            diagnostics.apply(Arc::make_mut(entries));
+        }
+        let selected = processes::selection(self).map(|process| process.id);
+        let table_selection = tables::selection(self);
+        let old = {
+            let mut state = self.state.borrow_mut();
+            if snapshot.process_error {
+                std::mem::swap(&mut snapshot.processes, &mut state.snapshot.processes);
+            }
+            if !state.priorities.is_empty() {
+                state
+                    .priorities
+                    .retain(|id, _| snapshot.processes.iter().any(|process| process.id == *id));
+            }
+            state.performance.record(&snapshot);
+            std::mem::replace(&mut state.snapshot, snapshot)
+        };
+        sampler.recycle(old);
+        processes::refresh(self, selected, false);
+        processes::update_headers(self);
+        let page = self.state.borrow().page;
+        match page {
+            Page::Performance => performance::refresh(self),
+            _ if page.uses_table() => tables::refresh(self, table_selection.as_ref(), false),
+            _ => {}
+        }
+        self.status();
+        self.maybe_read_diagnostics();
+    }
+
+    fn maybe_read_diagnostics(&self) {
+        let state = self.state.borrow();
+        let denied = matches!(&state.snapshot.panel, crate::panels::PanelData::Startup(entries) if entries.iter().any(|e| e.impact_error == Some(5)));
+        let should = self.diagnostic_prompt.borrow().should_prompt(
+            state.page == Page::Startup,
+            denied,
+            self.job.borrow().is_some(),
+            self.diagnostics.borrow().is_some(),
+        );
+        drop(state);
+        // Background refresh must not steal focus or repeatedly prompt. Unit
+        // tests exercise the gate independently without displaying UAC.
+        if !cfg!(test)
+            && !self.elevated
+            && should
+            && unsafe { GetForegroundWindow() } == self.window.get()
+        {
+            self.read_diagnostics();
+        }
+    }
+
+    fn read_diagnostics(&self) {
+        if self.job.borrow().is_some() {
+            return;
+        }
+        self.diagnostic_prompt.borrow_mut().attempted();
+        if !self.confirm("读取启动影响诊断需要管理员授权。是否允许临时读取？\n\n只授权这次读取，完成后辅助进程自动退出；当前窗口保持原有权限。取消不影响其他功能。") { return; }
+        self.run_job(|owner| {
+            Ok(match actions::diagnostics::request(owner) {
+                Ok(data) => data.map_or(Effect::None, Effect::Diagnostics),
+                Err(error) => Effect::DiagnosticFailed(error),
+            })
+        });
+    }
+
+    fn status(&self) {
+        let Some(c) = self.controls.get() else { return };
+        let state = self.state.borrow();
+        let snapshot = &state.snapshot;
+        let mode = match (state.preferences.rate, snapshot.pressure) {
+            (Rate::Paused, _) => String::from("已暂停"),
+            (_, Pressure::Normal) => format!("每 {:.1} 秒刷新", snapshot.interval.as_secs_f64()),
+            (_, Pressure::High | Pressure::Critical) => {
+                format!(
+                    "内存压力升高 · 每 {:.1} 秒刷新",
+                    snapshot.interval.as_secs_f64()
+                )
+            }
+        };
+        let mut text = if state.page == Page::Settings {
+            String::from("常规设置按用户保存；系统入口接管适用于本机所有用户")
+        } else if snapshot.time.is_none() {
+            String::from("正在采集系统数据…")
+        } else {
+            format!("{} 个进程   ·   {mode}", snapshot.processes.len())
+        };
+        let missing_io = match (
+            snapshot.disk_via_process_counters,
+            snapshot.network_via_process_counters,
+        ) {
+            (true, true) => None,
+            (true, false) => Some("进程网络"),
+            (false, true) => Some("进程磁盘"),
+            (false, false) => Some("进程磁盘和网络"),
+        };
+        if state.page == Page::Processes
+            && let (Some(error), Some(metrics)) = (snapshot.io_error, missing_io)
+        {
+            use std::fmt::Write;
+            if error == 5 {
+                let _ = write!(text, "   ·   {metrics}需要系统跟踪权限");
+            } else {
+                let _ = write!(text, "   ·   {metrics}不可用（{error}）");
+            }
+        }
+        let page = state.page;
+        if snapshot.process_error && matches!(page, Page::Processes | Page::Details | Page::Users) {
+            text.push_str("   ·   进程采样失败，将重试");
+        }
+        drop(state);
+        if page.uses_table() {
+            text = tables::status(self);
+            if mode == "已暂停" {
+                text.push_str("   ·   已暂停");
+            }
+        }
+        if self.job.borrow().is_some() {
+            text.push_str("   ·   正在处理操作…");
+        }
+        win::set_text(c.status, &text);
+    }
+
+    fn button_state(&self) {
+        let Some(c) = self.controls.get() else { return };
+        if self.state.borrow().page == Page::Settings {
+            c.settings.sync_replacement(self.job.borrow().is_some());
+        }
+        let page = self.state.borrow().page;
+        let primary = match page {
+            Page::Processes => processes::selection(self)
+                .filter(|process| process.id.started != 0)
+                .map(|p| {
+                    (
+                        if p.desktop_shell {
+                            "重新启动"
+                        } else {
+                            "结束任务"
+                        },
+                        true,
+                    )
+                }),
+            _ if page.uses_table() => tables::primary_label(self),
+            _ => None,
+        };
+        if let Some((label, _)) = primary
+            && win::window_text(c.end) != label
+        {
+            win::set_text(c.end, label);
+        }
+        if primary.is_none() && unsafe { GetFocus() } == c.end {
+            unsafe {
+                SetFocus(match page {
+                    Page::Processes => c.list,
+                    _ if page.uses_table() => c.table,
+                    _ => c.navigation,
+                })
+            };
+        }
+        show(c.end, primary.is_some());
+        unsafe {
+            EnableWindow(
+                c.end,
+                i32::from(
+                    primary.is_some_and(|(_, enabled)| enabled) && self.job.borrow().is_none(),
+                ),
+            )
+        };
+    }
+
+    fn command(&self, id: u16, notification: u16) {
+        let Some(c) = self.controls.get().copied() else {
+            return;
+        };
+        if settings::command(self, id, notification)
+            || tables::toggle_column(self, id)
+            || tables::command(self, id)
+        {
+            return;
+        }
+        match id {
+            NAVIGATION if u32::from(notification) == LBN_SELCHANGE => {
+                let selected = send(c.navigation, LB_GETCURSEL, 0, 0);
+                if let Some(page) = Page::from_index(selected as usize) {
+                    self.switch_page(page);
+                }
+            }
+            RUN => {
+                if let Err(error) = actions::run_new_task(self.instance, self.window.get()) {
+                    win::message(self.window.get(), &error.to_string(), true);
+                }
+            }
+            OPTIONS => self.options(),
+            SEARCH if u32::from(notification) == EN_CHANGE && !self.sync_search.get() => {
+                let page = self.state.borrow().page;
+                let query = win::window_text(c.search).trim().to_owned();
+                if page == Page::Processes {
+                    let selected = processes::selection(self).map(|process| process.id);
+                    self.state.borrow_mut().processes.search = query;
+                    processes::refresh(self, selected, true);
+                } else if page.uses_table() {
+                    let selected = tables::selection(self);
+                    self.state.borrow_mut().tables.search[page as usize] = query;
+                    tables::refresh(self, selected.as_ref(), true);
+                }
+            }
+            DEVICES if u32::from(notification) == LBN_SELCHANGE => performance::change_device(self),
+            REFRESH => {
+                if let Some(sampler) = self.sampler.get() {
+                    sampler.refresh();
+                }
+            }
+            FAST | NORMAL | LOW | PAUSE => {
+                let rate = match id {
+                    FAST => Rate::Fast,
+                    NORMAL => Rate::Normal,
+                    LOW => Rate::Low,
+                    _ => Rate::Paused,
+                };
+                self.change_preferences(|preferences| preferences.rate = rate);
+            }
+            GROUP => {
+                self.change_preferences(|preferences| preferences.grouped = !preferences.grouped);
+            }
+            EXPAND_ALL | COLLAPSE_ALL => processes::expand_all(self, id == EXPAND_ALL),
+            RESOURCE_MONITOR => {
+                self.run_job(|owner| actions::resource_monitor(owner).map(|()| Effect::None))
+            }
+            READ_DIAGNOSTICS if self.state.borrow().page == Page::Startup => {
+                self.read_diagnostics()
+            }
+            NORMS => {
+                let mut state = self.state.borrow_mut();
+                state.processes.memory_percent = !state.processes.memory_percent;
+                drop(state);
+                unsafe { InvalidateRect(c.list, null(), 0) };
+            }
+            TOPMOST => {
+                self.change_preferences(|preferences| preferences.topmost = !preferences.topmost);
+            }
+            GRAPH => {
+                let mut state = self.state.borrow_mut();
+                state.performance.per_cpu = !state.performance.per_cpu;
+                drop(state);
+                unsafe { InvalidateRect(c.graph, null(), 0) };
+            }
+            COPY => performance::copy(self),
+            END if self.state.borrow().page != Page::Processes => tables::primary(self),
+            END | RESTART_EXPLORER | EFFICIENCY | SWITCH | LOCATION | PROPERTIES | ONLINE
+            | DUMP => self.process_action(id),
+            _ => {}
+        }
+    }
+
+    fn options(&self) {
+        let Some(c) = self.controls.get() else { return };
+        let (
+            page,
+            Preferences {
+                rate,
+                grouped,
+                topmost,
+                ..
+            },
+        ) = {
+            let state = self.state.borrow();
+            (state.page, state.preferences)
+        };
+        let mut rect = RECT::default();
+        unsafe { GetWindowRect(c.options, &mut rect) };
+        let mut entries = vec![
+            (REFRESH, "立即刷新\tF5", 0),
+            (0, "", MF_SEPARATOR),
+            (FAST, "高频刷新（0.5 秒）", checked(rate == Rate::Fast)),
+            (NORMAL, "正常刷新（1 秒）", checked(rate == Rate::Normal)),
+            (LOW, "低频刷新（4 秒）", checked(rate == Rate::Low)),
+            (PAUSE, "暂停刷新", checked(rate == Rate::Paused)),
+            (0, "", MF_SEPARATOR),
+            (TOPMOST, "始终置顶", checked(topmost)),
+        ];
+        if page == Page::Processes {
+            entries.extend([
+                (GROUP, "按类型分组", checked(grouped)),
+                (EXPAND_ALL, "全部展开", 0),
+                (COLLAPSE_ALL, "全部折叠", 0),
+            ]);
+        }
+        if page == Page::Performance {
+            entries.push((RESOURCE_MONITOR, "打开资源监视器", 0));
+        }
+        tables::append_options(self, page, &mut entries);
+        if page == Page::Startup {
+            entries.push((
+                READ_DIAGNOSTICS,
+                "授权读取启动诊断…",
+                if self.job.borrow().is_some() {
+                    MF_GRAYED
+                } else {
+                    0
+                },
+            ));
+        }
+        self.menu(
+            &entries,
+            rect.right,
+            rect.bottom + scale(4, self.dpi()),
+            TPM_RIGHTALIGN,
+        );
+    }
+
+    fn menu(&self, entries: &[(u16, &str, u32)], x: i32, y: i32, alignment: u32) {
+        if let Some(id) = self.menu_choice(entries, x, y, alignment) {
+            self.command(id, 0);
+        }
+    }
+
+    fn menu_choice(
+        &self,
+        entries: &[(u16, &str, u32)],
+        x: i32,
+        y: i32,
+        alignment: u32,
+    ) -> Option<u16> {
+        let menu = unsafe { CreatePopupMenu() };
+        if menu.is_null() {
+            return None;
+        }
+        for &(id, label, style) in entries {
+            unsafe {
+                AppendMenuW(
+                    menu,
+                    MF_STRING | style,
+                    usize::from(id),
+                    wide(label).as_ptr(),
+                )
+            };
+        }
+        let id = unsafe {
+            TrackPopupMenu(
+                menu,
+                TPM_RETURNCMD | TPM_RIGHTBUTTON | alignment,
+                x,
+                y,
+                0,
+                self.window.get(),
+                null(),
+            )
+        };
+        unsafe { DestroyMenu(menu) };
+        (id != 0).then_some(id as u16)
+    }
+
+    fn set_topmost(&self, topmost: bool) {
+        unsafe {
+            SetWindowPos(
+                self.window.get(),
+                if topmost {
+                    HWND_TOPMOST
+                } else {
+                    HWND_NOTOPMOST
+                },
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+    }
+
+    fn change_preferences(&self, change: impl FnOnce(&mut Preferences)) {
+        let (previous, preferences) = {
+            let mut state = self.state.borrow_mut();
+            let previous = state.preferences;
+            change(&mut state.preferences);
+            state.processes.grouped = state.preferences.grouped;
+            (previous, state.preferences)
+        };
+        if previous == preferences {
+            return;
+        }
+        if let Some(c) = self.controls.get() {
+            c.settings.sync(preferences);
+        }
+        if previous.topmost != preferences.topmost {
+            self.set_topmost(preferences.topmost);
+        }
+        if previous.acrylic != preferences.acrylic || previous.theme != preferences.theme {
+            self.apply_palette();
+        }
+        if previous.grouped != preferences.grouped {
+            let selected = processes::selection(self).map(|process| process.id);
+            processes::refresh(self, selected, false);
+        }
+        if let Some(sampler) = self.sampler.get() {
+            if previous.rate != preferences.rate {
+                sampler.change_rate(preferences.rate);
+            }
+            if previous.all_history != preferences.all_history {
+                sampler.set_history_scope(preferences.all_history);
+            }
+            if previous.local_history != preferences.local_history {
+                sampler.set_history_source(preferences.local_history);
+            }
+        }
+        self.status();
+        self.button_state();
+        if !cfg!(test)
+            && let Err(error) = preferences.save()
+        {
+            win::message(self.window.get(), &format!("无法保存设置\n{error}"), true);
+        }
+    }
+
+    fn jump(&self, page: Page, pid: u32) {
+        self.state.borrow_mut().tables.search[page as usize] = pid.to_string();
+        self.switch_page(page);
+        if let Some(c) = self.controls.get() {
+            unsafe { SetFocus(c.table) };
+        }
+    }
+
+    fn confirm(&self, text: &str) -> bool {
+        unsafe {
+            MessageBoxW(
+                self.window.get(),
+                wide(text).as_ptr(),
+                wide(TITLE).as_ptr(),
+                MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
+            ) == IDYES
+        }
+    }
+
+    fn process_action(&self, command: u16) {
+        let page = self.state.borrow().page;
+        if page == Page::Processes
+            && matches!(command, END | RESTART_EXPLORER)
+            && let Some(process) = processes::selection(self).filter(|p| p.desktop_shell)
+        {
+            let id = process.id;
+            if self.job.borrow().is_none()
+                && self.confirm("重新启动 Windows 资源管理器？桌面和任务栏会暂时消失。")
+            {
+                self.run_job(move |_| actions::restart_explorer(id).map(|()| Effect::Updated));
+            }
+            return;
+        }
+        if command == RESTART_EXPLORER {
+            return;
+        }
+        if page == Page::Processes
+            && command == END
+            && let Some(mut members) = processes::selected_members(self)
+        {
+            members.sort_unstable_by_key(|id| id.started);
+            self.privileged_action(actions::privileged::Action::End(members));
+            return;
+        }
+        if page == Page::Processes
+            && command == EFFICIENCY
+            && processes::selected_members(self).is_some()
+        {
+            return;
+        }
+        let selected = if page == Page::Processes {
+            processes::selection(self)
+        } else {
+            tables::selected_process(self)
+        };
+        if let Some(process) = selected {
+            self.process_action_on(command, process);
+        }
+    }
+
+    fn process_action_on(&self, command: u16, process: Process) {
+        if self.job.borrow().is_some() {
+            return;
+        }
+        let id = process.id;
+        if id.started == 0 && command != ONLINE {
+            return;
+        }
+        if command == END {
+            self.privileged_action(actions::privileged::Action::End(vec![id]));
+            return;
+        }
+        if command == EFFICIENCY
+            && process.efficient != Some(true)
+            && self.state.borrow().preferences.confirm_efficiency
+            && !self.confirm(&format!("对 {} 启用效率模式？", process.name))
+        {
+            return;
+        }
+        let priority = self.state.borrow().priorities.get(&id).copied();
+        let path = if command == DUMP {
+            let Some(path) = actions::dump_path(self.window.get(), id) else {
+                return;
+            };
+            Some(path)
+        } else {
+            None
+        };
+        self.run_job(move |owner| match command {
+            END => actions::end_task(id).map(|_| Effect::Updated),
+            EFFICIENCY => actions::toggle_efficiency(id, priority)
+                .map(|priority| Effect::Efficiency(id, priority)),
+            SWITCH => actions::switch_to(id, process.window as HWND).map(|_| Effect::Switched),
+            LOCATION => actions::open_file_location(owner, id).map(|_| Effect::None),
+            PROPERTIES => actions::properties(owner, id).map(|_| Effect::None),
+            ONLINE => actions::search_online(owner, &process.name).map(|_| Effect::None),
+            DUMP => {
+                let path = path.expect("the dump dialog returned a path");
+                actions::write_dump(id, &path).map(|_| Effect::Dump(path.display().to_string()))
+            }
+            _ => Ok(Effect::None),
+        });
+    }
+
+    fn run_job(&self, execute: impl FnOnce(HWND) -> io::Result<Effect> + Send + 'static) {
+        if self.job.borrow().is_some() {
+            return;
+        }
+        let window = self.window.get() as isize;
+        let completion = self.result.clone();
+        let worker = thread::Builder::new()
+            .name("task-manager-action".into())
+            .stack_size(384 * 1024)
+            .spawn(move || {
+                let apartment = unsafe {
+                    CoInitializeEx(
+                        null(),
+                        (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32,
+                    )
+                };
+                let owner = window as HWND;
+                let result = execute(owner);
+                if apartment >= 0 {
+                    unsafe { CoUninitialize() };
+                }
+                *completion.lock().unwrap() = Some(result);
+                unsafe { PostMessageW(owner, ACTION_DONE, 0, 0) };
+            });
+        match worker {
+            Ok(worker) => self.job.replace(Some(worker)),
+            Err(error) => {
+                win::message(self.window.get(), &error.to_string(), true);
+                return;
+            }
+        };
+        self.button_state();
+        self.status();
+    }
+
+    fn privileged_action(&self, action: actions::privileged::Action) {
+        self.run_job(move |owner| {
+            action.run(owner).map(|performed| {
+                if performed {
+                    Effect::Updated
+                } else {
+                    Effect::None
+                }
+            })
+        });
+    }
+
+    fn action_done(&self) {
+        let job = self.job.borrow_mut().take();
+        if let Some(job) = job {
+            let _ = job.join();
+        }
+        let result = self.result.lock().unwrap().take();
+        match result {
+            Some(Ok(Effect::Diagnostics(diagnostics))) => {
+                self.diagnostic_failure.borrow_mut().take();
+                let selected = tables::selection(self);
+                if let crate::panels::PanelData::Startup(entries) =
+                    &mut self.state.borrow_mut().snapshot.panel
+                {
+                    diagnostics.apply(Arc::make_mut(entries));
+                }
+                *self.diagnostics.borrow_mut() = Some(diagnostics);
+                if self.state.borrow().page == Page::Startup {
+                    tables::refresh(self, selected.as_ref(), false);
+                }
+            }
+            Some(Ok(Effect::DiagnosticFailed(error))) => {
+                self.record_diagnostic_failure(error.to_string(), error.code());
+                win::message(self.window.get(), &error.to_string(), true);
+            }
+            Some(Ok(Effect::Updated)) => self.command(REFRESH, 0),
+            Some(Ok(Effect::Efficiency(id, priority))) => {
+                let mut state = self.state.borrow_mut();
+                if let Some(priority) = priority {
+                    state.priorities.insert(id, priority);
+                } else {
+                    state.priorities.remove(&id);
+                }
+                drop(state);
+                self.command(REFRESH, 0);
+            }
+            Some(Ok(Effect::Dump(path))) => {
+                win::message(self.window.get(), &format!("已保存内存转储\n{path}"), false)
+            }
+            Some(Ok(Effect::Message(text))) => win::message(self.window.get(), &text, false),
+            Some(Ok(Effect::Switched)) if self.state.borrow().preferences.minimize_on_use => {
+                unsafe { ShowWindow(self.window.get(), SW_MINIMIZE) };
+            }
+            Some(Err(error)) => win::message(self.window.get(), &error.to_string(), true),
+            _ => {}
+        }
+        self.button_state();
+        self.status();
+    }
+
+    fn record_diagnostic_failure(&self, message: String, code: i32) {
+        self.diagnostics.borrow_mut().take();
+        *self.diagnostic_failure.borrow_mut() = Some(message);
+        if let crate::panels::PanelData::Startup(entries) =
+            &mut self.state.borrow_mut().snapshot.panel
+        {
+            for entry in Arc::make_mut(entries) {
+                entry.impact = None;
+                entry.impact_error = Some(code);
+            }
+        }
+    }
+
+    fn start_sampler(&self, window: HWND) -> io::Result<()> {
+        let state = self.state.borrow();
+        let sampler = Sampler::start(
+            window,
+            state.page,
+            state.preferences.rate,
+            state.preferences.all_history,
+            state.preferences.local_history,
+        )?;
+        let _ = self.sampler.set(sampler);
+        Ok(())
+    }
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        if let Some(sampler) = self.sampler.take() {
+            drop(sampler);
+        }
+        if let Some(job) = self.job.get_mut().take() {
+            let _ = job.join();
+        }
+        delete_fonts([
+            self.font.get(),
+            self.small_font.get(),
+            self.strong_font.get(),
+            self.heading_font.get(),
+            self.device_font.get(),
+            self.reading_font.get(),
+        ]);
+        if !self.icon_font.get().is_null() {
+            unsafe { DeleteObject(self.icon_font.get()) };
+        }
+        if !self.chevron_font.get().is_null() {
+            unsafe { DeleteObject(self.chevron_font.get()) };
+        }
+    }
+}
+
+pub fn run() -> io::Result<()> {
+    let args = std::env::args_os().skip(1).collect::<Vec<_>>();
+    let entry = actions::replacement::entry_mode(&args)?;
+    if entry && actions::replacement::activate_or_launch()? {
+        return Ok(());
+    }
+    let page = if entry {
+        None
+    } else {
+        actions::elevation::launch_page(args)?
+    };
+    let instance = unsafe { GetModuleHandleW(null()) };
+    let app = Box::new(App::new(instance, Preferences::load()));
+    let window = create_window(&app)?;
+    if app.elevated {
+        win::set_text(window, &format!("{TITLE}（管理员）"));
+    }
+    if let Some(page) = page {
+        app.switch_page(page);
+    }
+    if let Err(error) = app.start_sampler(window) {
+        unsafe { DestroyWindow(window) };
+        return Err(error);
+    }
+    let apartment = unsafe {
+        CoInitializeEx(
+            null(),
+            (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32,
+        )
+    };
+    let result = message_loop(&app, window);
+    drop(app);
+    if apartment >= 0 {
+        unsafe { CoUninitialize() };
+    }
+    result
+}
+
+fn message_loop(app: &App, window: HWND) -> io::Result<()> {
+    unsafe { ShowWindow(window, SW_SHOWDEFAULT) };
+    let mut message = MSG::default();
+    loop {
+        let next = unsafe { GetMessageW(&mut message, null_mut(), 0, 0) };
+        if next < 0 {
+            let error = io::Error::last_os_error();
+            unsafe { DestroyWindow(window) };
+            return Err(error);
+        }
+        if next == 0 {
+            return Ok(());
+        }
+        if message.message == WM_KEYDOWN {
+            if message.wParam == VK_F5 as usize {
+                app.command(REFRESH, 0);
+                continue;
+            }
+            if let Some(c) = app.controls.get()
+                && message.wParam == VK_ESCAPE as usize
+                && unsafe { GetFocus() } == c.search
+            {
+                win::set_text(c.search, "");
+                continue;
+            }
+        }
+        if unsafe { IsDialogMessageW(window, &message) } == 0 {
+            unsafe {
+                TranslateMessage(&message);
+                DispatchMessageW(&message);
+            }
+        }
+    }
+}
+
+fn create_window(app: &App) -> io::Result<HWND> {
+    let common = INITCOMMONCONTROLSEX {
+        dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
+        dwICC: ICC_LISTVIEW_CLASSES,
+    };
+    if unsafe { InitCommonControlsEx(&common) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    performance::register(app.instance)?;
+    let class = WNDCLASSW {
+        lpfnWndProc: Some(window_proc),
+        hInstance: app.instance,
+        hCursor: unsafe { LoadCursorW(null_mut(), IDC_ARROW) },
+        hIcon: icons::application_icon(app.instance),
+        hbrBackground: unsafe { GetSysColorBrush(COLOR_WINDOW) },
+        lpszClassName: CLASS,
+        ..Default::default()
+    };
+    if unsafe { RegisterClassW(&class) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let dpi = unsafe { GetDpiForSystem() }.max(96);
+    let (mut width, mut height) = (scale(1240, dpi), scale(736, dpi));
+    let mut work = RECT::default();
+    let available =
+        unsafe { SystemParametersInfoW(SPI_GETWORKAREA, 0, (&mut work as *mut RECT).cast(), 0) }
+            != 0;
+    let (x, y) = if available {
+        let (work_width, work_height) = (work.right - work.left, work.bottom - work.top);
+        width = width.min(work_width);
+        height = height.min(work_height);
+        (
+            work.left + (work_width - width) / 2,
+            work.top + (work_height - height) / 2,
+        )
+    } else {
+        (CW_USEDEFAULT, CW_USEDEFAULT)
+    };
+    let window = unsafe {
+        CreateWindowExW(
+            WS_EX_CONTROLPARENT,
+            CLASS,
+            wide(TITLE).as_ptr(),
+            WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+            x,
+            y,
+            width,
+            height,
+            null_mut(),
+            null_mut(),
+            app.instance,
+            (app as *const App).cast(),
+        )
+    };
+    if window.is_null() {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(window)
+    }
+}
+
+fn app(window: HWND) -> Option<&'static App> {
+    let pointer = unsafe { GetWindowLongPtrW(window, GWLP_USERDATA) } as *const App;
+    // The pointer is cleared at WM_NCDESTROY before the owning message loop returns.
+    unsafe { pointer.as_ref() }
+}
+
+unsafe extern "system" fn window_proc(
+    window: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if message == WM_NCCREATE {
+        let data = unsafe { &*(lparam as *const CREATESTRUCTW) };
+        let app = unsafe { &*(data.lpCreateParams as *const App) };
+        app.window.set(window);
+        unsafe { SetWindowLongPtrW(window, GWLP_USERDATA, app as *const App as isize) };
+        // The default procedure initializes the caption from CREATESTRUCTW.
+        return unsafe { DefWindowProcW(window, message, wparam, lparam) };
+    }
+    let Some(app) = app(window) else {
+        return unsafe { DefWindowProcW(window, message, wparam, lparam) };
+    };
+    match message {
+        WM_CREATE => {
+            return match app.create() {
+                Ok(()) => 0,
+                Err(error) => {
+                    unsafe { SetLastError(error.raw_os_error().unwrap_or(1) as u32) };
+                    -1
+                }
+            };
+        }
+        WM_SIZE => {
+            if wparam != SIZE_MINIMIZED as usize {
+                app.layout();
+            } else if app.state.borrow().preferences.hide_when_minimized {
+                app.tray.hide(window);
+            }
+            return 0;
+        }
+        WM_DPICHANGED => {
+            app.update_fonts();
+            app.update_backdrop();
+            let rect = unsafe { &*(lparam as *const RECT) };
+            unsafe {
+                SetWindowPos(
+                    window,
+                    null_mut(),
+                    rect.left,
+                    rect.top,
+                    rect.right - rect.left,
+                    rect.bottom - rect.top,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                )
+            };
+            app.layout();
+            return 0;
+        }
+        WM_GETMINMAXINFO => {
+            let dpi = app.dpi();
+            let mut rect = RECT {
+                left: 0,
+                top: 0,
+                right: scale(MIN_CLIENT.0, dpi),
+                bottom: scale(MIN_CLIENT.1, dpi),
+            };
+            unsafe { AdjustWindowRectExForDpi(&mut rect, WS_OVERLAPPEDWINDOW, 0, 0, dpi) };
+            let limits = unsafe { &mut *(lparam as *mut MINMAXINFO) };
+            limits.ptMinTrackSize.x = rect.right - rect.left;
+            limits.ptMinTrackSize.y = rect.bottom - rect.top;
+            return 0;
+        }
+        WM_COMMAND => {
+            app.command(wparam as u16, (wparam >> 16) as u16);
+            return 0;
+        }
+        WM_ERASEBKGND => return 1,
+        WM_PAINT => {
+            let mut paint = PAINTSTRUCT::default();
+            let dc = unsafe { BeginPaint(window, &mut paint) };
+            style::paint_chrome(app, dc, false);
+            unsafe { EndPaint(window, &paint) };
+            return 0;
+        }
+        WM_PRINTCLIENT => {
+            style::paint_chrome(app, wparam as HDC, true);
+            return 0;
+        }
+        WM_SETTINGCHANGE | WM_SYSCOLORCHANGE | WM_THEMECHANGED | WM_DWMCOMPOSITIONCHANGED => {
+            app.apply_palette()
+        }
+        WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
+            return style::control_color(app, lparam as HWND, wparam as HDC);
+        }
+        WM_DRAWITEM if lparam != 0 => {
+            let item = unsafe { &*(lparam as *const DRAWITEMSTRUCT) };
+            let saved = unsafe { SaveDC(item.hDC) };
+            let handled = style::draw_item(app, item);
+            if saved != 0 {
+                unsafe { RestoreDC(item.hDC, saved) };
+            }
+            if handled {
+                return 1;
+            }
+        }
+        WM_LBUTTONDOWN if app.state.borrow().page.searchable() => {
+            let (x, y) = coordinates(lparam);
+            let search = Layout::new(app.client(), app.dpi()).search;
+            if let Some(c) = app.controls.get()
+                && unsafe { PtInRect(&search, POINT { x, y }) } != 0
+            {
+                unsafe { SetFocus(c.search) };
+                return 0;
+            }
+        }
+        WM_NOTIFY if lparam != 0 => {
+            let notice = unsafe { &*(lparam as *const NMHDR) };
+            if notice.idFrom == usize::from(LIST) {
+                return processes::notify(app, notice.code, lparam);
+            }
+            if notice.idFrom == usize::from(TABLE) {
+                return tables::notify(app, notice.code, lparam);
+            }
+            return 0;
+        }
+        WM_CONTEXTMENU => {
+            if let Some(c) = app.controls.get() {
+                if wparam as HWND == c.graph {
+                    performance::context(app, coordinates(lparam));
+                }
+                if wparam as HWND == c.list {
+                    processes::context(app, coordinates(lparam));
+                }
+                if wparam as HWND == c.table {
+                    tables::context(app, coordinates(lparam));
+                }
+            }
+            return 0;
+        }
+        SNAPSHOT_READY => {
+            app.update();
+            return 0;
+        }
+        icons::READY => {
+            app.icons.borrow_mut().drain();
+            if let Some(c) = app.controls.get() {
+                unsafe {
+                    InvalidateRect(c.list, null(), 0);
+                    InvalidateRect(c.table, null(), 0);
+                }
+            }
+            return 0;
+        }
+        ACTION_DONE => {
+            app.action_done();
+            return 0;
+        }
+        actions::elevation::RETURNED => {
+            actions::elevation::restore_after_authorization(window, lparam as HWND, wparam as u32);
+            return 0;
+        }
+        actions::replacement::ACTIVATE => {
+            app.tray.delete(window);
+            actions::replacement::activate_window(window);
+            return 1;
+        }
+        tray::CALLBACK => {
+            app.tray.notify(window, lparam as u32);
+            return 0;
+        }
+        message if message == app.tray.taskbar_created => {
+            app.tray.recreate(window);
+            return 0;
+        }
+        WM_DESTROY => {
+            app.icons.borrow_mut().stop();
+            app.tray.delete(window);
+            if let Some(sampler) = app.sampler.get() {
+                sampler.stop();
+            }
+            unsafe { PostQuitMessage(0) };
+            return 0;
+        }
+        WM_NCDESTROY => {
+            unsafe { SetWindowLongPtrW(window, GWLP_USERDATA, 0) };
+        }
+        _ => {}
+    }
+    unsafe { DefWindowProcW(window, message, wparam, lparam) }
+}
+
+fn send(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    unsafe { SendMessageW(window, message, wparam, lparam) }
+}
+
+fn scale(value: i32, dpi: u32) -> i32 {
+    (value * dpi as i32 + 48) / 96
+}
+
+fn place(window: HWND, x: i32, y: i32, width: i32, height: i32) {
+    unsafe { MoveWindow(window, x, y, width.max(1), height.max(1), 1) };
+}
+
+fn show(window: HWND, visible: bool) {
+    let shown = unsafe { GetWindowLongW(window, GWL_STYLE) } as u32 & WS_VISIBLE != 0;
+    if shown != visible {
+        unsafe { ShowWindow(window, if visible { SW_SHOWNA } else { SW_HIDE }) };
+    }
+}
+
+fn delete_fonts(fonts: [HFONT; 6]) {
+    for font in fonts.into_iter().filter(|font| !font.is_null()) {
+        unsafe { DeleteObject(font) };
+    }
+}
+
+fn create_font(height: i32, weight: i32, dpi: u32) -> HFONT {
+    unsafe {
+        CreateFontW(
+            -scale(height, dpi),
+            0,
+            0,
+            0,
+            weight,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET as u32,
+            OUT_DEFAULT_PRECIS as u32,
+            CLIP_DEFAULT_PRECIS as u32,
+            CLEARTYPE_QUALITY as u32,
+            DEFAULT_PITCH as u32,
+            w!("Segoe UI"),
+        )
+    }
+}
+
+fn checked(value: bool) -> u32 {
+    if value { MF_CHECKED } else { MF_UNCHECKED }
+}
+
+fn coordinates(value: LPARAM) -> (i32, i32) {
+    (i32::from(value as i16), i32::from((value >> 16) as i16))
+}

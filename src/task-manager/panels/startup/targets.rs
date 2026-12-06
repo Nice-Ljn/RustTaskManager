@@ -1,0 +1,249 @@
+use crate::win::{from_wide, wide};
+use quick_xml::{Reader, events::Event};
+use std::{
+    fs::File,
+    io::Read,
+    os::windows::ffi::OsStrExt,
+    path::{Component, Path, PathBuf},
+    ptr::null_mut,
+};
+use windows::Win32::{
+    System::Com::{
+        CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+        CoUninitialize, IPersistFile, STGM_READ,
+    },
+    UI::Shell::{IShellLinkW, SLGP_RAWPATH, ShellLink},
+};
+use windows::core::{Interface, PCWSTR};
+use windows_sys::Win32::{
+    Foundation::ERROR_INSUFFICIENT_BUFFER,
+    Storage::Packaging::Appx::{GetPackagePathByFullName, GetPackagesByPackageFamily},
+};
+
+pub(super) struct Target {
+    pub path: PathBuf,
+    pub command: String,
+}
+struct Com(bool);
+impl Drop for Com {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe { CoUninitialize() };
+        }
+    }
+}
+
+/// Read a shortcut without resolving it, contacting its target, or executing it.
+pub(super) fn shortcut(path: &Path) -> Option<Target> {
+    let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+    if hr.is_err() && hr.0 != 0x80010106u32 as i32 {
+        return None;
+    }
+    let _com = Com(hr.is_ok());
+    let link: IShellLinkW =
+        unsafe { CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER) }.ok()?;
+    let file: IPersistFile = link.cast().ok()?;
+    let encoded: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    unsafe { file.Load(PCWSTR(encoded.as_ptr()), STGM_READ) }.ok()?;
+    let mut target = vec![0; 32768];
+    unsafe { link.GetPath(&mut target, null_mut(), SLGP_RAWPATH.0 as u32) }.ok()?;
+    let mut arguments = vec![0; 32768];
+    unsafe { link.GetArguments(&mut arguments) }.ok()?;
+    make_target(PathBuf::from(from_wide(&target)), &from_wide(&arguments))
+}
+fn make_target(path: PathBuf, args: &str) -> Option<Target> {
+    if !path.is_absolute() {
+        return None;
+    }
+    let command = format!(
+        "\"{}\"{}{}",
+        path.display(),
+        if args.is_empty() { "" } else { " " },
+        args
+    );
+    Some(Target { path, command })
+}
+
+pub(super) fn package(family: &str, task: &str) -> Option<Target> {
+    package_manifest(family, |folder, xml| {
+        let (exe, args) = manifest_target(xml, task)?;
+        let relative = Path::new(&exe);
+        relative
+            .components()
+            .all(|c| matches!(c, Component::Normal(_)))
+            .then(|| make_target(folder.join(relative), &args))
+            .flatten()
+    })
+}
+
+pub(crate) fn package_icon_identity(family: &str, task: &str) -> Option<String> {
+    package_manifest(family, |_, xml| {
+        manifest_application(xml, task).map(|id| format!("{family}!{id}"))
+    })
+}
+
+fn package_manifest<T>(
+    family: &str,
+    mut select: impl FnMut(&Path, &str) -> Option<T>,
+) -> Option<T> {
+    let family = wide(family);
+    let (mut count, mut length) = (0, 0);
+    if unsafe {
+        GetPackagesByPackageFamily(
+            family.as_ptr(),
+            &mut count,
+            null_mut(),
+            &mut length,
+            null_mut(),
+        )
+    } != ERROR_INSUFFICIENT_BUFFER
+        || count > 256
+        || length > 1_048_576
+    {
+        return None;
+    }
+    let mut names = vec![null_mut(); count as usize];
+    let mut buffer = vec![0; length as usize];
+    if unsafe {
+        GetPackagesByPackageFamily(
+            family.as_ptr(),
+            &mut count,
+            names.as_mut_ptr(),
+            &mut length,
+            buffer.as_mut_ptr(),
+        )
+    } != 0
+    {
+        return None;
+    }
+    for name in names.into_iter().take(count as usize) {
+        let mut length = 0;
+        if unsafe { GetPackagePathByFullName(name, &mut length, null_mut()) }
+            != ERROR_INSUFFICIENT_BUFFER
+            || length > 32768
+        {
+            continue;
+        }
+        let mut path = vec![0; length as usize];
+        if unsafe { GetPackagePathByFullName(name, &mut length, path.as_mut_ptr()) } != 0 {
+            continue;
+        }
+        let folder = PathBuf::from(from_wide(&path));
+        let mut xml = String::new();
+        if File::open(folder.join("AppxManifest.xml"))
+            .and_then(|file| file.take(2_097_153).read_to_string(&mut xml))
+            .is_err()
+            || xml.len() > 2_097_152
+        {
+            continue;
+        }
+        if let Some(result) = select(&folder, &xml) {
+            return Some(result);
+        }
+    }
+    None
+}
+
+fn manifest_application(xml: &str, task: &str) -> Option<String> {
+    let mut reader = Reader::from_str(xml);
+    let mut application = None;
+    let mut startup_extension = false;
+    for _ in 0..32768 {
+        match reader.read_event().ok()? {
+            Event::Start(tag) | Event::Empty(tag) => {
+                let attribute = |key: &[u8]| {
+                    tag.attributes().find_map(|a| {
+                        let a = a.ok()?;
+                        (a.key.local_name().as_ref() == key)
+                            .then(|| {
+                                a.decode_and_unescape_value(reader.decoder())
+                                    .ok()
+                                    .map(|s| s.into_owned())
+                            })
+                            .flatten()
+                    })
+                };
+                match tag.local_name().as_ref() {
+                    b"Application" => application = attribute(b"Id"),
+                    b"Extension" => {
+                        startup_extension =
+                            attribute(b"Category").as_deref() == Some("windows.startupTask")
+                    }
+                    b"StartupTask"
+                        if startup_extension && attribute(b"TaskId").as_deref() == Some(task) =>
+                    {
+                        return application;
+                    }
+                    _ => {}
+                }
+            }
+            Event::End(tag) => match tag.local_name().as_ref() {
+                b"Application" => application = None,
+                b"Extension" => startup_extension = false,
+                _ => {}
+            },
+            Event::Eof | Event::DocType(_) => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
+fn manifest_target(xml: &str, task: &str) -> Option<(String, String)> {
+    let mut reader = Reader::from_str(xml);
+    let mut application = None;
+    let mut extension = None;
+    let mut depth = 0usize;
+    loop {
+        match reader.read_event().ok()? {
+            Event::Start(tag) | Event::Empty(tag) => {
+                let mut exe = None;
+                let mut args = String::new();
+                let mut category = None;
+                let mut id = None;
+                for attr in tag.attributes() {
+                    let attr = attr.ok()?;
+                    let value = attr
+                        .decode_and_unescape_value(reader.decoder())
+                        .ok()?
+                        .into_owned();
+                    match attr.key.local_name().as_ref() {
+                        b"Executable" => exe = Some(value),
+                        b"Arguments" => args = value,
+                        b"Category" => category = Some(value),
+                        b"TaskId" => id = Some(value),
+                        _ => {}
+                    }
+                }
+                match tag.local_name().as_ref() {
+                    b"Application" => application = exe,
+                    b"Extension" => {
+                        extension = if category.as_deref() == Some("windows.startupTask") {
+                            exe.or_else(|| application.clone()).map(|exe| (exe, args))
+                        } else {
+                            None
+                        }
+                    }
+                    b"StartupTask" if id.as_deref() == Some(task) => return extension,
+                    _ => {}
+                }
+                // Bound the number of tags as well as the input file size.
+                depth += 1;
+                if depth > 32768 {
+                    return None;
+                }
+            }
+            Event::End(tag) => match tag.local_name().as_ref() {
+                b"Application" => application = None,
+                b"Extension" => extension = None,
+                _ => {}
+            },
+            Event::DocType(_) | Event::Eof => return None,
+            _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "../../../../tests/task-manager/startup_targets.rs"]
+mod tests;

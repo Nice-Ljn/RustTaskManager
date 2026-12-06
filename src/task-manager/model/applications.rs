@@ -1,0 +1,233 @@
+use std::collections::{HashMap, HashSet};
+
+use super::{Group, Process, ProcessId, Row, Sort};
+
+pub struct Application {
+    pub summary: Process,
+    pub members: Vec<usize>,
+}
+
+#[derive(Default)]
+pub struct Applications {
+    pub items: Vec<Application>,
+    pub expanded: HashSet<ProcessId>,
+}
+
+impl Applications {
+    pub fn rebuild(
+        &mut self,
+        rows: &mut Vec<Row>,
+        processes: &[Process],
+        sort: Sort,
+        search: &str,
+        grouped: bool,
+        collapsed: &[bool; 3],
+    ) {
+        self.items.clear();
+        let mut owners = vec![None; processes.len()];
+        let mut identities = HashMap::new();
+        let by_pid: HashMap<_, _> = processes
+            .iter()
+            .enumerate()
+            .map(|(index, process)| (process.id.pid, index))
+            .collect();
+        for (index, process) in processes
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.group == Group::App)
+        {
+            let key = process
+                .application
+                .as_ref()
+                .zip(process.session)
+                .filter(|_| !process.desktop_shell);
+            let application = key
+                .and_then(|key| identities.get(&key).copied())
+                .unwrap_or_else(|| {
+                    let next = self.items.len();
+                    self.items.push(Application {
+                        summary: process.clone(),
+                        members: Vec::new(),
+                    });
+                    if let Some(key) = key {
+                        identities.insert(key, next);
+                    }
+                    next
+                });
+            owners[index] = Some(application);
+        }
+        for (index, process) in processes.iter().enumerate() {
+            if owners[index].is_some() || process.desktop_shell || process.group == Group::System {
+                continue;
+            }
+            if let Some(application) = process
+                .application
+                .as_ref()
+                .zip(process.session)
+                .and_then(|key| identities.get(&key))
+                .copied()
+            {
+                owners[index] = Some(application);
+                continue;
+            }
+            let mut child = process;
+            // A registered app is not a helper of a different app just because
+            // one launched the other.
+            if process
+                .application
+                .as_deref()
+                .is_some_and(|key| !key.contains(['\\', '/']) && key.contains('!'))
+            {
+                continue;
+            }
+            for _ in 0..processes.len() {
+                let Some(&parent_index) = by_pid.get(&child.parent_pid) else {
+                    break;
+                };
+                let parent = &processes[parent_index];
+                if child.id.started == 0
+                    || parent.id.started == 0
+                    || child.id.started <= parent.id.started
+                    || child.session.is_none()
+                    || child.session != parent.session
+                    || parent.group == Group::System
+                    || parent.name.eq_ignore_ascii_case("explorer.exe")
+                {
+                    break;
+                }
+                if let Some(application) = owners[parent_index] {
+                    owners[index] = Some(application);
+                    break;
+                }
+                child = parent;
+            }
+        }
+        for (index, owner) in owners.iter().enumerate() {
+            if let Some(owner) = *owner {
+                self.items[owner].members.push(index);
+            }
+        }
+        for application in &mut self.items {
+            aggregate(application, processes);
+            application
+                .members
+                .sort_unstable_by(|&a, &b| sort.compare(&processes[a], &processes[b]));
+        }
+        self.expanded
+            .retain(|id| self.items.iter().any(|app| app.summary.id == *id));
+        rows.clear();
+        for (index, application) in self.items.iter().enumerate() {
+            if application
+                .members
+                .iter()
+                .any(|&i| matches(&processes[i], search))
+            {
+                if application.members.len() > 1 {
+                    rows.push(Row::Application(index));
+                } else {
+                    rows.push(Row::Process(application.members[0]));
+                }
+            }
+        }
+        rows.extend(processes.iter().enumerate().filter_map(|(index, p)| {
+            (owners[index].is_none() && matches(p, search)).then_some(Row::Process(index))
+        }));
+        let record = |row: Row| match row {
+            Row::Application(index) => &self.items[index].summary,
+            Row::Process(index) => &processes[index],
+            _ => unreachable!(),
+        };
+        rows.sort_unstable_by(|&a, &b| {
+            let (a, b) = (record(a), record(b));
+            if grouped {
+                a.group.cmp(&b.group).then_with(|| sort.compare(a, b))
+            } else {
+                sort.compare(a, b)
+            }
+        });
+        let roots = std::mem::take(rows);
+        for group in Group::ALL {
+            if !grouped && group != Group::App {
+                break;
+            }
+            let members: Vec<_> = roots
+                .iter()
+                .copied()
+                .filter(|&row| !grouped || record(row).group == group)
+                .collect();
+            if members.is_empty() {
+                continue;
+            }
+            if grouped {
+                rows.push(Row::Group(group, members.len()));
+                if collapsed[group as usize] && search.is_empty() {
+                    continue;
+                }
+            }
+            for row in members {
+                rows.push(row);
+                if let Row::Application(index) = row {
+                    let application = &self.items[index];
+                    if !search.is_empty() || self.expanded.contains(&application.summary.id) {
+                        rows.extend(application.members.iter().filter_map(|&i| {
+                            (search.is_empty() || matches(&processes[i], search))
+                                .then_some(Row::Child(i))
+                        }));
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn matches(process: &Process, search: &str) -> bool {
+    search.is_empty()
+        || search.parse::<u32>().ok() == Some(process.id.pid)
+        || [
+            &*process.name,
+            process.label(),
+            process.publisher.as_deref().unwrap_or(""),
+            process.application.as_deref().unwrap_or(""),
+        ]
+        .iter()
+        .any(|text| {
+            text.as_bytes()
+                .windows(search.len())
+                .any(|part| part.eq_ignore_ascii_case(search.as_bytes()))
+        })
+}
+
+fn aggregate(application: &mut Application, processes: &[Process]) {
+    let members = &application.members;
+    let summary = &mut application.summary;
+    let sum = |metric: fn(&Process) -> Option<u64>| {
+        members.iter().try_fold(0u64, |total, &i| {
+            Some(total.saturating_add(metric(&processes[i])?))
+        })
+    };
+    summary.memory = sum(|p| p.memory);
+    summary.disk = sum(|p| p.disk);
+    summary.network = sum(|p| p.network);
+    summary.cpu = members.iter().try_fold(0.0f64, |total, &i| {
+        Some((total + processes[i].cpu?).min(100.0))
+    });
+    let gpu = members
+        .iter()
+        .filter_map(|&i| processes[i].gpu.map(|v| (i, v)))
+        .max_by(|(_, a), (_, b)| a.total_cmp(b));
+    summary.gpu = gpu.map(|(_, value)| value);
+    summary.gpu_engine = gpu.and_then(|(i, _)| processes[i].gpu_engine.clone());
+    summary.hung = members.iter().any(|&i| processes[i].hung);
+    summary.suspended = members
+        .iter()
+        .map(|&i| processes[i].suspended)
+        .try_fold(true, |all, suspended| Some(all && suspended?));
+    summary.efficient = members
+        .iter()
+        .map(|&i| processes[i].efficient)
+        .try_fold(true, |all, efficient| Some(all && efficient?));
+}
+
+#[cfg(test)]
+#[path = "../../../tests/task-manager/applications.rs"]
+mod tests;

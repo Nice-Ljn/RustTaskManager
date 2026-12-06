@@ -1,0 +1,44 @@
+# This repository tracks only the Rust Task Manager in the shared workspace.
+# Add new project-wide files here explicitly; Nexus Mods files stay local.
+/*
+!/.gitignore
+!/.gitattributes
+!/AGENTS.md
+!/README.task-manager.md
+!/Cargo.toml
+!/Cargo.lock
+!/build.rs
+
+!/src/
+/src/*
+!/src/task-manager/
+
+!/tests/
+/tests/*
+!/tests/task-manager/
+
+!/assets/
+/assets/*
+!/assets/task-manager.ico
+!/assets/task-manager.manifest
+!/assets/task-manager-icon.ps1
+!/assets/restore-task-manager.ps1
+
+!/docs/
+/docs/*
+!/docs/task-manager.md
+
+# Build products, diagnostics, browser sessions, and Python caches.
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+build/
+dist/
+*.egg-info/
+.nexus-browser/
+output/
+target/
