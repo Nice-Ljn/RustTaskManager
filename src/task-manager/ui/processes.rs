@@ -11,7 +11,8 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_DELETE, VK_LEFT, VK_RET
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use super::{
-    App, DUMP, EFFICIENCY, END, LOCATION, NORMS, ONLINE, PROPERTIES, SWITCH, checked, scale, send,
+    App, DISK_PERCENT, DUMP, EFFICIENCY, END, LOCATION, NETWORK_PERCENT, NORMS, ONLINE, PROPERTIES,
+    SWITCH, checked, scale, send,
 };
 use crate::model::{Applications, Column, DeviceKind, Process, ProcessId, Row, Sort, percent};
 use crate::win::wide;
@@ -29,6 +30,8 @@ pub(super) struct View {
     collapsed: [bool; 3],
     header_usage: [Option<u8>; Column::ALL.len()],
     pub(super) memory_percent: bool,
+    pub(super) disk_percent: bool,
+    pub(super) network_percent: bool,
 }
 
 impl Default for View {
@@ -43,6 +46,8 @@ impl Default for View {
             collapsed: [false; 3],
             header_usage: [None; Column::ALL.len()],
             memory_percent: false,
+            disk_percent: false,
+            network_percent: false,
         }
     }
 }
@@ -505,7 +510,32 @@ fn display(app: &App, item: &mut LVITEMW) {
             );
         }
         Column::Memory => metric(&mut cell, process.memory.map(|value| Size(value as f64))),
+        Column::Disk if state.processes.disk_percent => {
+            let total: u64 = state.snapshot.processes.iter().filter_map(|p| p.disk).sum();
+            metric(
+                &mut cell,
+                process
+                    .disk
+                    .and_then(|value| percent(value, total))
+                    .map(Percent),
+            );
+        }
         Column::Disk => metric(&mut cell, process.disk.map(|value| Transfer(value as f64))),
+        Column::Network if state.processes.network_percent => {
+            let total: u64 = state
+                .snapshot
+                .processes
+                .iter()
+                .filter_map(|p| p.network)
+                .sum();
+            metric(
+                &mut cell,
+                process
+                    .network
+                    .and_then(|value| percent(value, total))
+                    .map(Percent),
+            );
+        }
         Column::Network => metric(
             &mut cell,
             process.network.map(|value| Network(value as f64)),
@@ -686,6 +716,16 @@ pub(super) fn context(app: &App, (mut x, mut y): (i32, i32)) {
             (super::tables::GOTO_SERVICES, "转到服务", 0),
             (0, "", MF_SEPARATOR),
             (NORMS, "内存列显示百分比", checked(memory_percent)),
+            (
+                DISK_PERCENT,
+                "磁盘列显示百分比",
+                checked(app.state.borrow().processes.disk_percent),
+            ),
+            (
+                NETWORK_PERCENT,
+                "网络列显示百分比",
+                checked(app.state.borrow().processes.network_percent),
+            ),
         ],
         x,
         y,

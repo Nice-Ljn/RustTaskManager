@@ -61,8 +61,25 @@ impl Diagnostics {
         parse(xml).map(Self)
     }
     pub fn apply(&self, entries: &mut [Entry]) {
-        for entry in entries {
-            entry.impact = measure(&entry.command, &self.0);
+        let commands: Vec<_> = entries
+            .iter()
+            .map(|entry| {
+                if entry.package_task().is_some() && entry.path.is_none() {
+                    None // A manifest TaskId without a target is not a command line.
+                } else {
+                    arguments(&entry.command)
+                }
+            })
+            .collect();
+        let mut registrations = HashMap::new();
+        for args in commands.iter().flatten() {
+            *registrations.entry(args).or_insert(0usize) += 1;
+        }
+        for (entry, command) in entries.iter_mut().zip(&commands) {
+            entry.impact = command
+                .as_ref()
+                .filter(|cmd| registrations.get(cmd) == Some(&1))
+                .and_then(|cmd| measure_arguments(cmd, &self.0));
             entry.impact_error = None;
         }
     }
@@ -84,11 +101,7 @@ impl Process {
 
 pub(super) fn attach(entries: &mut [Entry]) {
     match load() {
-        Ok(records) => {
-            for entry in entries {
-                entry.impact = measure(&entry.command, &records);
-            }
-        }
+        Ok(records) => Diagnostics(records).apply(entries),
         Err(e) => {
             for entry in entries {
                 entry.impact_error = Some(e.raw_os_error().unwrap_or(13));
@@ -203,10 +216,14 @@ pub(crate) fn read_xml(sid: &str) -> io::Result<String> {
     }
     xml::decode(&bytes)
 }
+#[cfg(test)]
 fn measure(command: &str, records: &[Process]) -> Option<Usage> {
+    measure_arguments(&arguments(command)?, records)
+}
+
+fn measure_arguments(command: &[String], records: &[Process]) -> Option<Usage> {
     // Exact command matching prevents attributing a different invocation of
     // the same executable (e.g. an updater) to this startup registration.
-    let command = arguments(command)?;
     let mut selected: HashSet<usize> = records
         .iter()
         .enumerate()
@@ -256,9 +273,54 @@ fn arguments(command: &str) -> Option<Vec<String>> {
         .map(|i| unsafe { owned_wide(*ptr.add(i)) })
         .collect();
     unsafe { LocalFree(ptr.cast()) };
+    for argument in args.iter_mut().skip(1) {
+        *argument = expand_environment(argument);
+    }
     let exe = args.first_mut()?;
-    *exe = exe.replace('/', "\\").to_lowercase();
+    *exe = executable_identity(exe);
     Some(args)
+}
+
+fn executable_identity(executable: &str) -> String {
+    let expanded = if executable.contains('%') {
+        let source = crate::win::wide(executable);
+        let mut buffer = vec![0u16; 32768];
+        let length = unsafe {
+            windows_sys::Win32::System::Environment::ExpandEnvironmentStringsW(
+                source.as_ptr(),
+                buffer.as_mut_ptr(),
+                buffer.len() as u32,
+            )
+        };
+        if length > 1 && length as usize <= buffer.len() {
+            crate::win::from_wide(&buffer[..length as usize - 1])
+        } else {
+            executable.to_owned()
+        }
+    } else {
+        executable.to_owned()
+    };
+    expanded.replace('/', "\\").to_lowercase()
+}
+
+fn expand_environment(value: &str) -> String {
+    if !value.contains('%') {
+        return value.to_owned();
+    }
+    let source = crate::win::wide(value);
+    let mut buffer = vec![0u16; 32768];
+    let length = unsafe {
+        windows_sys::Win32::System::Environment::ExpandEnvironmentStringsW(
+            source.as_ptr(),
+            buffer.as_mut_ptr(),
+            buffer.len() as u32,
+        )
+    };
+    if length > 1 && length as usize <= buffer.len() {
+        crate::win::from_wide(&buffer[..length as usize - 1])
+    } else {
+        value.to_owned()
+    }
 }
 
 #[cfg(test)]

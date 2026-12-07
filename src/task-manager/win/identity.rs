@@ -1,6 +1,20 @@
 use std::sync::Arc;
 use windows_sys::Win32::Foundation::HWND;
 
+pub(crate) fn indirect_name(source: &str) -> Option<String> {
+    use windows_sys::Win32::UI::Shell::SHLoadIndirectString;
+    let mut text = vec![0u16; 32768];
+    let hr = unsafe {
+        SHLoadIndirectString(
+            super::wide(source).as_ptr(),
+            text.as_mut_ptr(),
+            text.len() as u32,
+            std::ptr::null(),
+        )
+    };
+    (hr >= 0 && text[0] != 0).then(|| super::from_wide(&text))
+}
+
 pub(crate) fn app_name(identity: &str) -> Option<Arc<str>> {
     use windows::{
         Win32::UI::Shell::{IShellItem, SHCreateItemFromParsingName, SIGDN_NORMALDISPLAY},

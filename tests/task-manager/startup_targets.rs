@@ -2,9 +2,18 @@ use super::*;
 #[test]
 fn package_artwork_uses_the_application_containing_the_startup_task() {
     let xml = r#"<Package><Applications><Application Id="First"><Extensions><Extension Category="windows.startupTask"><StartupTask TaskId="A"/></Extension></Extensions></Application><Application Id="Second"><Extensions><Extension Category="windows.startupTask"><StartupTask TaskId="B"/></Extension></Extensions></Application></Applications></Package>"#;
-    assert_eq!(manifest_application(xml, "B"), Some("Second".into()));
-    assert_eq!(manifest_application(xml, "A"), Some("First".into()));
-    assert_eq!(manifest_application(xml, "Missing"), None);
+    assert_eq!(manifest_labels(xml, "B"), Some(("Second".into(), None)));
+    assert_eq!(manifest_labels(xml, "A"), Some(("First".into(), None)));
+    assert_eq!(manifest_labels(xml, "Missing"), None);
+}
+#[test]
+fn task_labels_are_specific_to_each_registration() {
+    let xml = r#"<Application Id="Suite"><Extension Category="windows.startupTask"><StartupTask TaskId="A" DisplayName="Sync &amp; backup"/><StartupTask TaskId="B" DisplayName="Launcher"/></Extension></Application>"#;
+    for (id, label) in [("A", "Sync & backup"), ("B", "Launcher")] {
+        let (_, name) = manifest_labels(xml, id).unwrap();
+        assert_eq!(task_label("test", &name.unwrap()).as_deref(), Some(label));
+    }
+    assert!(task_label("MissingPackage", "ms-resource:NoSuchKey").is_none());
 }
 #[test]
 fn package_manifest_matches_task_and_inherits_application_executable() {

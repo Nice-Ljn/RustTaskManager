@@ -78,7 +78,14 @@ pub fn affinity_dialog(instance: HINSTANCE, owner: HWND, id: ProcessId) -> io::R
     match changed {
         -1 => Err(io::Error::last_os_error()),
         0 => Ok(false),
-        _ => apply_affinity(process, masks.group, masks.current).map(|()| true),
+        _ => match apply_affinity(process, masks.group, masks.current) {
+            Ok(()) => Ok(true),
+            Err(error) if error.raw_os_error() == Some(5) && !super::elevation::is_elevated()? => {
+                crate::actions::privileged::Action::Affinity(id, masks.group, masks.current)
+                    .run(owner)
+            }
+            Err(error) => Err(error),
+        },
     }
 }
 
@@ -127,6 +134,11 @@ fn apply_affinity(process: HANDLE, group: u16, mask: usize) -> io::Result<()> {
             size_of::<GROUP_AFFINITY>() as u32,
         )
     })
+}
+
+pub(crate) fn apply_affinity_action(id: ProcessId, group: u16, mask: usize) -> io::Result<()> {
+    let process = live_process(id, PROCESS_SET_INFORMATION)?;
+    apply_affinity(process.as_raw_handle(), group, mask)
 }
 
 fn nt_result(status: i32) -> io::Result<()> {

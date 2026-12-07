@@ -280,9 +280,7 @@ fn package_entries(entries: &mut Vec<Entry>) {
             let name = family
                 .rsplit_once('_')
                 .map_or(family.as_str(), |(name, _)| name);
-            let name = targets::package_icon_identity(&family, &task)
-                .and_then(|id| crate::win::identity::app_name(&id))
-                .unwrap_or_else(|| Arc::from(name));
+            let name = targets::package_name(&family, &task).unwrap_or_else(|| Arc::from(name));
             entries.push(Entry {
                 source: Source::Package,
                 key: Arc::from(format!("{family}\\{task}")),
@@ -395,6 +393,71 @@ pub fn change(entry: &Entry, enabled: bool) -> io::Result<()> {
         exists,
         source.root(),
         &approval_path(source),
+    )
+}
+
+pub(crate) fn machine_request(
+    entry: &Entry,
+    enabled: bool,
+) -> Option<crate::actions::privileged::Action> {
+    let kind = match entry.source {
+        Source::MachineRun => 1,
+        Source::MachineRun32 => 2,
+        Source::CommonFolder => 3,
+        _ => return None,
+    };
+    Some(crate::actions::privileged::Action::MachineStartup(
+        kind,
+        entry.key.to_string(),
+        if kind == 3 {
+            0
+        } else {
+            command_stamp(&entry.command)
+        },
+        enabled,
+    ))
+}
+
+fn command_stamp(command: &str) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut h = DefaultHasher::new();
+    command.hash(&mut h);
+    h.finish()
+}
+
+pub(crate) fn change_machine(kind: u8, name: &str, stamp: u64, enabled: bool) -> io::Result<()> {
+    let source = match kind {
+        1 => Source::MachineRun,
+        2 => Source::MachineRun32,
+        3 => Source::CommonFolder,
+        _ => return Err(io::Error::from_raw_os_error(87)),
+    };
+    let exists = if kind == 3 {
+        Path::new(name).file_name() == Some(OsStr::new(name))
+            && !name.contains(':')
+            && startup_folder(source).is_some_and(|p| p.join(name).is_file())
+    } else {
+        let command = read_command(&run_key(source)?, name, &mut vec![0; 16384])?;
+        command_stamp(&command) == stamp
+    };
+    if !exists {
+        return Err(io::Error::other("启动项已改变，请刷新后重试"));
+    }
+    let flag = read_approval(&open_approval(source), name)?;
+    let expected = if enabled {
+        Status::Disabled
+    } else {
+        Status::Enabled
+    };
+    if approved_status(Ok(flag)) != expected {
+        return Err(io::Error::other("启动状态已改变，请刷新后重试"));
+    }
+    let mut now = FILETIME::default();
+    unsafe { GetSystemTimeAsFileTime(&mut now) };
+    Key::create(source.root(), &approval_path(source))?.write(
+        name,
+        REG_BINARY,
+        &approval_bytes(flag, enabled, ticks(now))?,
     )
 }
 

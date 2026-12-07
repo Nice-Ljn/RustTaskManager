@@ -375,16 +375,21 @@ fn load(key: Key, cache: &mut FileCache) -> Option<Arc<Icon>> {
     if key.window != 0 {
         let mut owner = 0;
         unsafe { GetWindowThreadProcessId(key.window as HWND, &mut owner) };
-        if owner == key.id.pid
-            && let Some(identity) = resources::window_identity(key.window as HWND)
-            && let Some(icon) = cached_file(
-                cache,
-                &format!("shell:AppsFolder\\{identity}"),
-                key.dpi,
-                true,
-            )
-        {
-            return Some(icon);
+        if owner == key.id.pid {
+            let window = key.window as HWND;
+            if let Some(icon) = resources::window_identity(window)
+                .and_then(|identity| {
+                    cached_file(
+                        cache,
+                        &format!("shell:AppsFolder\\{identity}"),
+                        key.dpi,
+                        true,
+                    )
+                })
+                .or_else(|| resources::window_artwork(window, scale(ICON_DIP, key.dpi)))
+            {
+                return Some(icon);
+            }
         }
     }
     let mut length = model.len() as u32;
@@ -398,16 +403,6 @@ fn load(key: Key, cache: &mut FileCache) -> Option<Arc<Icon>> {
         }
     }
     let mut path = vec![0u16; 32768];
-    if key.window != 0 {
-        let mut owner = 0;
-        unsafe { GetWindowThreadProcessId(key.window as HWND, &mut owner) };
-        if owner == key.id.pid
-            && let Some(icon) =
-                resources::window_artwork(key.window as HWND, scale(ICON_DIP, key.dpi))
-        {
-            return Some(icon);
-        }
-    }
     let mut length = path.len() as u32;
     if unsafe {
         QueryFullProcessImageNameW(process.as_raw_handle(), 0, path.as_mut_ptr(), &mut length)

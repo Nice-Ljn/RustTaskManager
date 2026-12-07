@@ -63,6 +63,9 @@ const ONLINE: u16 = 119;
 const DUMP: u16 = 120;
 const NORMS: u16 = 121;
 const GRAPH: u16 = 122;
+const DISK_PERCENT: u16 = 132;
+const NETWORK_PERCENT: u16 = 133;
+const SUMMARY: u16 = 134;
 const COPY: u16 = 123;
 const DETAILS: u16 = 124;
 const DEVICE_HEADING: u16 = 125;
@@ -521,8 +524,17 @@ impl App {
         c.settings.layout(&layout, dpi);
 
         let device_top = layout.device_top(dpi);
-        let sidebar = s(if compact { 168 } else { 204 }).min(width / 3);
-        let plot_left = left + sidebar + s(if compact { 18 } else { 30 });
+        let summary = self.state.borrow().performance.summary;
+        let sidebar = if summary {
+            0
+        } else {
+            s(if compact { 168 } else { 204 }).min(width / 3)
+        };
+        let plot_left = if summary {
+            left
+        } else {
+            left + sidebar + s(if compact { 18 } else { 30 })
+        };
         let plot_width = right - plot_left;
         place(
             c.devices,
@@ -532,7 +544,11 @@ impl App {
             footer - device_top - s(12),
         );
         place(c.device_title, plot_left, device_top, plot_width, s(34));
-        let plot_top = device_top + s(44);
+        let plot_top = if summary {
+            device_top
+        } else {
+            device_top + s(44)
+        };
         let metrics_height = {
             let state = self.state.borrow();
             state
@@ -598,7 +614,11 @@ impl App {
             performance::refresh(self);
         }
         for window in [c.devices, c.graph, c.details, c.device_title] {
-            show(window, page == Page::Performance);
+            show(
+                window,
+                page == Page::Performance
+                    && (!self.state.borrow().performance.summary || window == c.graph),
+            );
         }
         if let Some(sampler) = self.sampler.get() {
             sampler.select_page(page);
@@ -854,6 +874,16 @@ impl App {
                 drop(state);
                 unsafe { InvalidateRect(c.list, null(), 0) };
             }
+            DISK_PERCENT | NETWORK_PERCENT => {
+                let mut state = self.state.borrow_mut();
+                if id == DISK_PERCENT {
+                    state.processes.disk_percent = !state.processes.disk_percent;
+                } else {
+                    state.processes.network_percent = !state.processes.network_percent;
+                }
+                drop(state);
+                unsafe { InvalidateRect(c.list, null(), 0) };
+            }
             TOPMOST => {
                 self.change_preferences(|preferences| preferences.topmost = !preferences.topmost);
             }
@@ -862,6 +892,15 @@ impl App {
                 state.performance.per_cpu = !state.performance.per_cpu;
                 drop(state);
                 unsafe { InvalidateRect(c.graph, null(), 0) };
+            }
+            SUMMARY => {
+                let value = {
+                    let mut state = self.state.borrow_mut();
+                    state.performance.summary = !state.performance.summary;
+                    state.performance.summary
+                };
+                let _ = value;
+                self.layout();
             }
             COPY => performance::copy(self),
             END if self.state.borrow().page != Page::Processes => tables::primary(self),

@@ -73,14 +73,14 @@ impl Applications {
             let mut child = process;
             // A registered app is not a helper of a different app just because
             // one launched the other.
-            if process
-                .application
-                .as_deref()
-                .is_some_and(|key| !key.contains(['\\', '/']) && key.contains('!'))
-            {
-                continue;
-            }
             for _ in 0..processes.len() {
+                if child
+                    .application
+                    .as_deref()
+                    .is_some_and(|key| !key.contains(['\\', '/']) && key.contains('!'))
+                {
+                    break;
+                }
                 let Some(&parent_index) = by_pid.get(&child.parent_pid) else {
                     break;
                 };

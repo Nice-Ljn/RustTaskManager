@@ -13,9 +13,12 @@ const PREFIX: &str = "--privileged-action=";
 #[derive(Clone, Debug, PartialEq)]
 pub enum Action {
     End(Vec<ProcessId>),
+    Dump(ProcessId, String),
+    Affinity(ProcessId, u16, usize),
     Priority(ProcessId, u32),
     Virtualization(ProcessId, bool),
     Service(String, u8),
+    MachineStartup(u8, String, u64, bool),
     TaskManagerEntry(bool),
 }
 
@@ -40,6 +43,10 @@ impl Action {
         match self {
             Self::TaskManagerEntry(enabled) => super::replacement::change(*enabled),
             Self::End(ids) => super::end_tree(ids),
+            Self::Dump(id, path) => super::write_dump(*id, std::path::Path::new(path)),
+            Self::Affinity(id, group, mask) => {
+                super::affinity::apply_affinity_action(*id, *group, *mask)
+            }
             Self::Priority(id, value) => super::change_priority(*id, *value),
             Self::Virtualization(id, value) => super::set_virtualization(*id, *value),
             Self::Service(name, kind) => services::change(
@@ -53,6 +60,9 @@ impl Action {
                     _ => return Err(invalid()),
                 },
             ),
+            Self::MachineStartup(kind, name, stamp, enabled) => {
+                crate::panels::startup::change_machine(*kind, name, *stamp, *enabled)
+            }
         }
     }
     fn encode(&self) -> String {
@@ -63,6 +73,18 @@ impl Action {
                 "end:{}",
                 ids.iter().map(identity).collect::<Vec<_>>().join(";")
             ),
+            Self::Dump(id, path) => format!(
+                "dump:{}:{}:{}",
+                id.pid,
+                id.started,
+                path.as_bytes()
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect::<String>()
+            ),
+            Self::Affinity(id, group, mask) => {
+                format!("affinity:{}:{}:{}:{}", id.pid, id.started, group, mask)
+            }
             Self::Priority(id, value) => format!("priority:{}:{value}", identity(id)),
             Self::Virtualization(id, value) => {
                 format!("virtual:{}:{}", identity(id), u8::from(*value))
@@ -73,6 +95,14 @@ impl Action {
                     .iter()
                     .map(|b| format!("{b:02x}"))
                     .collect::<String>()
+            ),
+            Self::MachineStartup(kind, name, stamp, enabled) => format!(
+                "startup:{kind}:{}:{stamp}:{}",
+                name.as_bytes()
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect::<String>(),
+                u8::from(*enabled)
             ),
         }
     }
@@ -108,6 +138,69 @@ impl Action {
                     return Err(invalid());
                 }
                 Ok(Self::End(ids))
+            }
+            "dump" => {
+                let pid: u32 = rest
+                    .split(':')
+                    .next()
+                    .ok_or_else(invalid)?
+                    .parse()
+                    .map_err(|_| invalid())?;
+                let started: u64 = rest
+                    .split(':')
+                    .nth(1)
+                    .ok_or_else(invalid)?
+                    .parse()
+                    .map_err(|_| invalid())?;
+                let hex = rest.split(':').nth(2).ok_or_else(invalid)?;
+                if hex.is_empty()
+                    || hex.len() > 8192
+                    || !hex.len().is_multiple_of(2)
+                    || !hex.bytes().all(|b| b.is_ascii_hexdigit())
+                {
+                    return Err(invalid());
+                }
+                let bytes = (0..hex.len())
+                    .step_by(2)
+                    .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).map_err(|_| invalid()))
+                    .collect::<io::Result<Vec<_>>>()?;
+                let path = String::from_utf8(bytes).map_err(|_| invalid())?;
+                let id = ProcessId { pid, started };
+                if id.pid == 0
+                    || id.started == 0
+                    || !std::path::Path::new(&path).is_absolute()
+                    || path.as_bytes().contains(&0)
+                {
+                    return Err(invalid());
+                }
+                Ok(Self::Dump(id, path))
+            }
+            "affinity" => {
+                let mut parts = rest.split(':');
+                let pid: u32 = parts
+                    .next()
+                    .ok_or_else(invalid)?
+                    .parse()
+                    .map_err(|_| invalid())?;
+                let started: u64 = parts
+                    .next()
+                    .ok_or_else(invalid)?
+                    .parse()
+                    .map_err(|_| invalid())?;
+                let group: u16 = parts
+                    .next()
+                    .ok_or_else(invalid)?
+                    .parse()
+                    .map_err(|_| invalid())?;
+                let mask: usize = parts
+                    .next()
+                    .ok_or_else(invalid)?
+                    .parse()
+                    .map_err(|_| invalid())?;
+                if parts.next().is_some() || pid == 0 || started == 0 || mask == 0 {
+                    return Err(invalid());
+                }
+                Ok(Self::Affinity(ProcessId { pid, started }, group, mask))
             }
             "priority" | "virtual" => {
                 let (id, value) = rest.split_once(':').ok_or_else(invalid)?;
@@ -145,6 +238,43 @@ impl Action {
                 }
                 Ok(Self::Service(name, kind))
             }
+            "startup" => {
+                let mut parts = rest.split(':');
+                let kind: u8 = parts
+                    .next()
+                    .ok_or_else(invalid)?
+                    .parse()
+                    .map_err(|_| invalid())?;
+                let hex = parts.next().ok_or_else(invalid)?;
+                let stamp: u64 = parts
+                    .next()
+                    .ok_or_else(invalid)?
+                    .parse()
+                    .map_err(|_| invalid())?;
+                let enabled = match parts.next().ok_or_else(invalid)? {
+                    "0" => false,
+                    "1" => true,
+                    _ => return Err(invalid()),
+                };
+                if parts.next().is_some()
+                    || !(1..=3).contains(&kind)
+                    || hex.is_empty()
+                    || hex.len() > 1024
+                    || !hex.len().is_multiple_of(2)
+                    || !hex.bytes().all(|b| b.is_ascii_hexdigit())
+                {
+                    return Err(invalid());
+                }
+                let bytes = (0..hex.len())
+                    .step_by(2)
+                    .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).map_err(|_| invalid()))
+                    .collect::<io::Result<Vec<_>>>()?;
+                let name = String::from_utf8(bytes).map_err(|_| invalid())?;
+                if name.contains(['\\', '/']) || name.chars().any(char::is_control) {
+                    return Err(invalid());
+                }
+                Ok(Self::MachineStartup(kind, name, stamp, enabled))
+            }
             _ => Err(invalid()),
         }
     }
@@ -162,9 +292,12 @@ impl Action {
                 if *enabled { "接管" } else { "恢复" }
             ),
             Self::End(ids) => format!("结束选中的 {} 个进程", ids.len()),
+            Self::Dump(id, _) => format!("创建进程 {} 的内存转储", id.pid),
+            Self::Affinity(id, _, _) => format!("修改进程 {} 的处理器关联性", id.pid),
             Self::Priority(id, _) => format!("修改进程 {} 的优先级", id.pid),
             Self::Virtualization(id, _) => format!("修改进程 {} 的 UAC 虚拟化设置", id.pid),
             Self::Service(name, _) => format!("控制服务 {name}"),
+            Self::MachineStartup(_, name, _, _) => format!("修改启动项 {name}"),
         };
         let prompt = wide(&format!(
             "{description}需要管理员权限。是否仅授权本次操作？"

@@ -318,7 +318,7 @@ struct Collector {
     last_time: Option<Instant>,
     generation: u64,
     known: HashMap<u32, Known>,
-    windows: HashMap<u32, isize>,
+    windows: AppWindows,
     cpu_name: Arc<str>,
     powers: Vec<PROCESSOR_POWER_INFORMATION>,
     logical_count: u32,
@@ -361,7 +361,7 @@ impl Collector {
             last_time: None,
             generation: 0,
             known: HashMap::new(),
-            windows: HashMap::new(),
+            windows: AppWindows::default(),
             cpu_name: cpu_name(),
             powers: vec![PROCESSOR_POWER_INFORMATION::default(); logical_count.min(1024) as usize],
             logical_count,
@@ -558,11 +558,11 @@ impl Collector {
             return Err(io::Error::last_os_error());
         }
 
-        self.windows.clear();
+        self.windows.begin();
         unsafe {
             EnumWindows(
                 Some(app_window),
-                (&mut self.windows as *mut HashMap<u32, isize>) as LPARAM,
+                (&mut self.windows as *mut AppWindows) as LPARAM,
             )
         };
         rows.clear();
@@ -687,7 +687,7 @@ impl Collector {
         }
         known.cpu = ticks;
         known.generation = self.generation;
-        let window = self.windows.get(&pid).copied().unwrap_or_default();
+        let window = self.windows.current.get(&pid).copied().unwrap_or_default();
         let desktop_shell =
             pid != 0 && pid == sample.shell_pid && known.name.eq_ignore_ascii_case("explorer.exe");
         if known.presentation.as_ref().is_none_or(|p| {
@@ -807,11 +807,12 @@ impl Collector {
                 })
                 .unwrap_or_default()
         } else {
-            if let Some(previous) = &mut known.detail_info {
-                previous.cycles = None;
-                previous.page_faults = None;
-                previous.working_set = None;
-            }
+            // Detail baselines are only useful while the Details page is
+            // active. Releasing them here avoids retaining command lines,
+            // image paths and per-process metadata for every process after
+            // the user leaves that page.
+            known.detail_info = None;
+            known.detail_owner = None;
             details::Metrics::default()
         };
         let suspended = self
@@ -908,6 +909,31 @@ fn system_times() -> Option<CpuTimes> {
     })
 }
 
+#[derive(Default)]
+struct AppWindows {
+    previous: HashMap<u32, isize>,
+    current: HashMap<u32, isize>,
+}
+
+impl AppWindows {
+    fn begin(&mut self) {
+        std::mem::swap(&mut self.current, &mut self.previous);
+        self.current.clear();
+    }
+
+    fn record(&mut self, pid: u32, window: isize) {
+        // Z-order changes on focus. Keep the representative only if enumerated again.
+        let representative = self.current.entry(pid).or_insert(window);
+        if self.previous.get(&pid) == Some(&window) {
+            *representative = window;
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "../../tests/task-manager/app_windows.rs"]
+mod app_window_tests;
+
 unsafe extern "system" fn app_window(window: HWND, context: LPARAM) -> i32 {
     use windows_sys::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
     let mut cloaked = 0u32;
@@ -933,8 +959,8 @@ unsafe extern "system" fn app_window(window: HWND, context: LPARAM) -> i32 {
     }
     let mut pid = 0;
     unsafe { GetWindowThreadProcessId(window, &mut pid) };
-    let windows = unsafe { &mut *(context as *mut HashMap<u32, isize>) };
-    windows.entry(pid).or_insert(window as isize);
+    let windows = unsafe { &mut *(context as *mut AppWindows) };
+    windows.record(pid, window as isize);
     1
 }
 

@@ -65,7 +65,7 @@ fn make_target(path: PathBuf, args: &str) -> Option<Target> {
 }
 
 pub(super) fn package(family: &str, task: &str) -> Option<Target> {
-    package_manifest(family, |folder, xml| {
+    package_manifest(family, |folder, _, xml| {
         let (exe, args) = manifest_target(xml, task)?;
         let relative = Path::new(&exe);
         relative
@@ -77,14 +77,40 @@ pub(super) fn package(family: &str, task: &str) -> Option<Target> {
 }
 
 pub(crate) fn package_icon_identity(family: &str, task: &str) -> Option<String> {
-    package_manifest(family, |_, xml| {
-        manifest_application(xml, task).map(|id| format!("{family}!{id}"))
+    package_manifest(family, |_, _, xml| {
+        manifest_labels(xml, task).map(|(id, _)| format!("{family}!{id}"))
     })
+}
+
+pub(super) fn package_name(family: &str, task: &str) -> Option<std::sync::Arc<str>> {
+    package_manifest(family, |_, full_name, xml| {
+        let (id, display) = manifest_labels(xml, task)?;
+        display
+            .as_deref()
+            .and_then(|s| task_label(full_name, s))
+            .map(Into::into)
+            .or_else(|| crate::win::identity::app_name(&format!("{family}!{id}")))
+    })
+}
+
+fn task_label(package: &str, value: &str) -> Option<String> {
+    let value = value.trim();
+    let Some(key) = value.strip_prefix("ms-resource:") else {
+        return (!value.is_empty()).then(|| value.to_owned());
+    };
+    let reference = if key.starts_with("//") {
+        value.to_owned()
+    } else if key.starts_with('/') {
+        format!("ms-resource://{key}")
+    } else {
+        format!("ms-resource:///Resources/{key}")
+    };
+    crate::win::identity::indirect_name(&format!("@{{{package}?{reference}}}"))
 }
 
 fn package_manifest<T>(
     family: &str,
-    mut select: impl FnMut(&Path, &str) -> Option<T>,
+    mut select: impl FnMut(&Path, &str, &str) -> Option<T>,
 ) -> Option<T> {
     let family = wide(family);
     let (mut count, mut length) = (0, 0);
@@ -137,15 +163,16 @@ fn package_manifest<T>(
         {
             continue;
         }
-        if let Some(result) = select(&folder, &xml) {
+        if let Some(result) = select(&folder, &unsafe { crate::win::owned_wide(name) }, &xml) {
             return Some(result);
         }
     }
     None
 }
 
-fn manifest_application(xml: &str, task: &str) -> Option<String> {
+fn manifest_labels(xml: &str, task: &str) -> Option<(String, Option<String>)> {
     let mut reader = Reader::from_str(xml);
+    reader.config_mut().expand_empty_elements = true;
     let mut application = None;
     let mut startup_extension = false;
     for _ in 0..32768 {
@@ -172,7 +199,7 @@ fn manifest_application(xml: &str, task: &str) -> Option<String> {
                     b"StartupTask"
                         if startup_extension && attribute(b"TaskId").as_deref() == Some(task) =>
                     {
-                        return application;
+                        return Some((application?, attribute(b"DisplayName")));
                     }
                     _ => {}
                 }
@@ -191,6 +218,7 @@ fn manifest_application(xml: &str, task: &str) -> Option<String> {
 
 fn manifest_target(xml: &str, task: &str) -> Option<(String, String)> {
     let mut reader = Reader::from_str(xml);
+    reader.config_mut().expand_empty_elements = true;
     let mut application = None;
     let mut extension = None;
     let mut depth = 0usize;

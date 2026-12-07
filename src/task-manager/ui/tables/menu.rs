@@ -378,7 +378,14 @@ fn execute(app: &App, selected: Target, command_id: u16) {
         Target::Process(process) => process_action(app, *process, command_id),
         Target::Startup(entry) => app.run_job(move |owner| match command_id {
             STARTUP_ENABLE | STARTUP_DISABLE => {
-                startup::change(&entry, command_id == STARTUP_ENABLE).map(|()| Effect::Updated)
+                let enabled = command_id == STARTUP_ENABLE;
+                if let Some(action) = startup::machine_request(&entry, enabled) {
+                    action
+                        .run(owner)
+                        .map(|done| if done { Effect::Updated } else { Effect::None })
+                } else {
+                    startup::change(&entry, enabled).map(|()| Effect::Updated)
+                }
             }
             STARTUP_LOCATION | STARTUP_PROPERTIES => {
                 let Some(path) = entry.path else {

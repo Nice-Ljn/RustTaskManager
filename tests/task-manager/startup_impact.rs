@@ -1,5 +1,40 @@
 use super::*;
 #[test]
+fn indistinguishable_registrations_do_not_each_receive_the_same_measurement() {
+    use crate::panels::startup::Source;
+    let xml = format!(
+        "<StartupInfo>{}</StartupInfo>",
+        process(10, 0, "t", "", "app.exe --boot", 42)
+    );
+    let diagnostics = Diagnostics::from_xml(&xml).unwrap();
+    let make = |source, key: &str, command: &str| Entry {
+        source,
+        key: key.into(),
+        name: key.into(),
+        publisher: None,
+        command: command.into(),
+        path: None,
+        status: Status::Enabled,
+        impact: None,
+        impact_error: Some(5),
+    };
+    let mut entries = [
+        make(Source::UserRun, "one", "app.exe --boot"),
+        make(Source::MachineRun, "two", r#""APP.EXE" --boot"#),
+    ];
+    diagnostics.apply(&mut entries);
+    assert!(
+        entries
+            .iter()
+            .all(|e| e.impact.is_none() && e.impact_error.is_none())
+    );
+    entries[1].command = "app.exe --other".into();
+    diagnostics.apply(&mut entries);
+    assert_eq!(entries[0].impact.unwrap().cpu_us, 42);
+    assert_eq!(entries[1].impact, None);
+}
+
+#[test]
 fn impact_threshold_boundaries() {
     for (cpu_us, disk_bytes, title) in [
         (0, 0, "低"),
@@ -164,4 +199,23 @@ fn command_identity_normalizes_quoting_but_preserves_argument_case() {
     );
     assert_ne!(arguments("app.exe --USER"), arguments("app.exe --user"));
     assert!(arguments("   ").is_none());
+}
+
+#[test]
+fn command_identity_expands_environment_variables_only_for_the_executable() {
+    let root = std::env::var("SystemRoot").unwrap();
+    let expanded = format!("{root}/System32/notepad.exe --User");
+    assert_eq!(
+        arguments("%SystemRoot%/System32/notepad.exe --User"),
+        arguments(&expanded)
+    );
+    assert_ne!(
+        arguments("%SystemRoot%/System32/notepad.exe --User"),
+        arguments("%SystemRoot%/System32/notepad.exe --user")
+    );
+    let temp = std::env::var("TEMP").unwrap();
+    assert_eq!(
+        arguments("app.exe %TEMP%/startup --User"),
+        arguments(&format!("app.exe {temp}/startup --User"))
+    );
 }

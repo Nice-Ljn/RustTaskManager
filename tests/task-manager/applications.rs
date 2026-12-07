@@ -217,6 +217,28 @@ fn publisher_search_matches_a_whole_app_and_keeps_unknown_publishers_missing() {
 }
 
 #[test]
+fn helpers_do_not_cross_an_unrelated_packaged_parent() {
+    let app = process(10, 0, "launcher.exe", "launcher", true);
+    let other = process(20, 10, "host.exe", "another_pkg!App", false);
+    let helper = process(30, 20, "child.exe", "child", false);
+    for processes in [
+        [app.clone(), other.clone(), helper.clone()],
+        [helper, app, other],
+    ] {
+        let mut apps = Applications::default();
+        apps.rebuild(
+            &mut Vec::new(),
+            &processes,
+            Sort::default(),
+            "",
+            true,
+            &[false; 3],
+        );
+        assert_eq!(apps.items[0].members.len(), 1);
+    }
+}
+
+#[test]
 fn system_components_and_their_descendants_do_not_merge_into_an_app() {
     let mut host = process(20, 10, "system-host.exe", "host", false);
     host.group = Group::System;

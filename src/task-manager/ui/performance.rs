@@ -16,7 +16,7 @@ use windows_sys::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock,
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use super::processes::{Network, Percent, Size, Transfer};
-use super::{App, COPY, GRAPH, checked, scale, send, style};
+use super::{App, COPY, GRAPH, SUMMARY, checked, scale, send, style};
 use crate::model::{Device, DeviceKind, History};
 use crate::sampler::Snapshot;
 use crate::win::{self, wide};
@@ -47,6 +47,7 @@ pub(super) struct View {
     selected: Option<Key>,
     refreshed_at: Option<Instant>,
     pub(super) per_cpu: bool,
+    pub(super) summary: bool,
     show_kernel: bool,
     engine_selection: HashMap<Key, Arc<str>>,
     layout_metrics: usize,
@@ -715,6 +716,7 @@ pub(super) fn context(app: &App, (mut x, mut y): (i32, i32)) {
     let chosen = state.performance.engine_selection.get(&device_key).cloned();
     let per_cpu = state.performance.per_cpu;
     let show_kernel = state.performance.show_kernel;
+    let summary = state.performance.summary;
     drop(state);
     if (x, y) == (-1, -1) {
         let mut rect = RECT::default();
@@ -729,6 +731,7 @@ pub(super) fn context(app: &App, (mut x, mut y): (i32, i32)) {
                 (GRAPH, "显示逻辑处理器", checked(per_cpu)),
                 (399, "显示内核时间", checked(show_kernel)),
                 (COPY, "复制", 0),
+                (SUMMARY, "图形摘要视图", checked(summary)),
             ],
             x,
             y,
@@ -746,6 +749,7 @@ pub(super) fn context(app: &App, (mut x, mut y): (i32, i32)) {
     } else if accelerator && !engines.is_empty() {
         let mut entries = vec![
             (COPY, "复制", 0),
+            (SUMMARY, "图形摘要视图", checked(summary)),
             (400, "多个引擎", checked(chosen.is_none())),
         ];
         entries.extend(engines.iter().enumerate().map(|(index, name)| {
@@ -757,6 +761,7 @@ pub(super) fn context(app: &App, (mut x, mut y): (i32, i32)) {
         }));
         match app.menu_choice(&entries, x, y, TPM_LEFTALIGN) {
             Some(COPY) => copy(app),
+            Some(SUMMARY) => app.command(SUMMARY, 0),
             Some(command) if command >= 400 => {
                 let mut state = app.state.borrow_mut();
                 if command == 400 {
@@ -775,7 +780,21 @@ pub(super) fn context(app: &App, (mut x, mut y): (i32, i32)) {
             _ => {}
         }
     } else {
-        app.menu(&[(COPY, "复制", 0)], x, y, TPM_LEFTALIGN);
+        if let Some(command) = app.menu_choice(
+            &[
+                (COPY, "复制", 0),
+                (SUMMARY, "图形摘要视图", checked(summary)),
+            ],
+            x,
+            y,
+            TPM_LEFTALIGN,
+        ) {
+            match command {
+                COPY => copy(app),
+                SUMMARY => app.command(SUMMARY, 0),
+                _ => {}
+            }
+        }
     }
 }
 

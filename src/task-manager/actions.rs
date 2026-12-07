@@ -633,7 +633,15 @@ pub fn dump_path(owner: HWND, id: ProcessId) -> Option<PathBuf> {
 }
 
 pub fn write_dump(id: ProcessId, path: &Path) -> io::Result<()> {
-    let handle = live_process(id, PROCESS_QUERY_INFORMATION | PROCESS_VM_READ)?;
+    let handle = match live_process(id, PROCESS_QUERY_INFORMATION | PROCESS_VM_READ) {
+        Ok(handle) => handle,
+        Err(error) if error.raw_os_error() == Some(5) && !elevation::is_elevated()? => {
+            return privileged::Action::Dump(id, path.to_string_lossy().into_owned())
+                .run(std::ptr::null_mut())
+                .map(|_| ());
+        }
+        Err(error) => return Err(error),
+    };
     let mut temporary = path.as_os_str().to_os_string();
     temporary.push(format!(".{}.partial", std::process::id()));
     let temporary = PathBuf::from(temporary);
