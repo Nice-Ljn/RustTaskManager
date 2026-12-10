@@ -125,3 +125,72 @@ fn virtualization_enabled() -> bool {
     hypervisor || unsafe { IsProcessorFeaturePresent(PF_VIRT_FIRMWARE_ENABLED) } != 0
 }
 mod smbios;
+
+// Read the compression store's resident working set. TotalCompressedSize also
+// includes nonresident data and is not the amount occupying physical RAM.
+pub(super) fn compressed_memory(query: QuerySystem) -> Option<u64> {
+    #[repr(C)]
+    #[derive(Default)]
+    struct Compression {
+        version: u32,
+        pid: u32,
+        resident: u32,
+        original: usize,
+        compressed: usize,
+        unique: usize,
+    }
+    #[repr(C)]
+    struct Store {
+        version: u32,
+        class: u32,
+        data: *mut Compression,
+        length: u32,
+    }
+    let mut compression = Compression {
+        version: 3,
+        ..Default::default()
+    };
+    let mut store = Store {
+        version: 1,
+        class: 22,
+        data: &mut compression,
+        length: size_of::<Compression>() as u32,
+    };
+    let status = unsafe {
+        query(
+            109,
+            (&mut store as *mut Store).cast(),
+            size_of::<Store>() as u32,
+            null_mut(),
+        )
+    };
+    if status < 0 {
+        return None;
+    }
+    // Use the full-width working set if the system permits a process query.
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::{
+        ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS},
+        Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION},
+    };
+    if let Ok(handle) = crate::win::owned(unsafe {
+        OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, compression.pid)
+    }) {
+        let mut counters = PROCESS_MEMORY_COUNTERS::default();
+        if unsafe {
+            GetProcessMemoryInfo(
+                handle.as_raw_handle(),
+                &mut counters,
+                size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+            )
+        } != 0
+        {
+            return Some(counters.WorkingSetSize as u64);
+        }
+    }
+    Some(u64::from(compression.resident))
+}
+
+#[cfg(test)]
+#[path = "../../../tests/task-manager/compression.rs"]
+mod compression_tests;

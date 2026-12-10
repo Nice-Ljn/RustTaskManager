@@ -203,10 +203,12 @@ impl Accelerators {
         let Some(index) = adapter_id(adapter).and_then(|id| self.indices.get(&id).copied()) else {
             return;
         };
-        if self.adapters[index].kind != DeviceKind::Gpu {
-            return;
-        }
-        let bytes = samples.gpu_memory[field].entry(pid).or_default();
+        let memory = match self.adapters[index].kind {
+            DeviceKind::Gpu => &mut samples.gpu_memory,
+            DeviceKind::Npu => &mut samples.npu_memory,
+            _ => return,
+        };
+        let bytes = memory[field].entry(pid).or_default();
         *bytes = bytes.saturating_add(value as u64);
     }
 
@@ -225,13 +227,14 @@ impl Accelerators {
         };
         let adapter = &self.adapters[index];
         samples.gpu_supported |= adapter.kind == DeviceKind::Gpu;
+        samples.npu_supported |= adapter.kind == DeviceKind::Npu;
         let key = (index, engine);
         if self.engines.len() >= MAX_ENGINES && !self.engines.contains_key(&key) {
             return;
         }
         let entry = self.engines.entry(key).or_insert_with(|| {
             let name = if label.is_empty() {
-                format!("引擎 {engine}").into()
+                crate::local_format!("引擎 {engine}", "引擎 {engine}", "Engine {engine}").into()
             } else {
                 Arc::from(label)
             };
@@ -240,18 +243,17 @@ impl Accelerators {
         entry.1 = (entry.1 + value).min(100.0);
         let device = &mut devices[index];
         device.value = Some(device.value.unwrap_or_default().max(entry.1));
-        if adapter.kind == DeviceKind::Gpu
-            && value > 0.0
-            && samples
-                .gpu_utilization
-                .get(&pid)
-                .is_none_or(|entry| entry.0 < value)
-        {
-            samples.gpu_utilization.insert(
+        let (prefix, utilization) = if adapter.kind == DeviceKind::Npu {
+            ("NPU", &mut samples.npu_utilization)
+        } else {
+            ("GPU", &mut samples.gpu_utilization)
+        };
+        if value > 0.0 && utilization.get(&pid).is_none_or(|entry| entry.0 < value) {
+            utilization.insert(
                 pid,
                 (
                     value.min(100.0),
-                    format!("GPU {} - {}", adapter.number, entry.0).into(),
+                    format!("{prefix} {} - {}", adapter.number, entry.0).into(),
                 ),
             );
         }

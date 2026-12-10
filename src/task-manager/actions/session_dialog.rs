@@ -35,9 +35,9 @@ pub fn prompt(
     let title = format!(
         "{} - {}",
         if connect {
-            "连接用户"
+            crate::i18n::text("连接用户")
         } else {
-            "发送消息"
+            crate::i18n::text("发送消息")
         },
         user.account
     );
@@ -90,7 +90,11 @@ fn template(title: &str, connect: bool) -> Vec<u32> {
         [10, 8, 280, 12],
         0xffff,
         0x82,
-        if connect { "密码" } else { "消息" },
+        if connect {
+            crate::i18n::text("密码")
+        } else {
+            crate::i18n::text("消息")
+        },
     );
     item(
         WS_TABSTOP
@@ -110,14 +114,18 @@ fn template(title: &str, connect: bool) -> Vec<u32> {
         [174, height - 23, 54, 15],
         IDOK as u16,
         0x80,
-        if connect { "连接" } else { "发送" },
+        if connect {
+            crate::i18n::text("连接")
+        } else {
+            crate::i18n::text("发送")
+        },
     );
     item(
         WS_TABSTOP,
         [236, height - 23, 54, 15],
         IDCANCEL as u16,
         0x80,
-        "取消",
+        crate::i18n::text("取消"),
     );
     words
         .chunks(2)
@@ -153,7 +161,7 @@ unsafe extern "system" fn dialog_proc(
             let edit = unsafe { GetDlgItem(window, 600) };
             let length = unsafe { GetWindowTextLengthW(edit) }.max(0) as usize;
             if length == 0 && !state.connect {
-                win::message(window, "请输入消息。", false);
+                win::message(window, crate::i18n::text("请输入消息。"), false);
                 return 1;
             }
             let mut text = Input(vec![0; length + 1]);

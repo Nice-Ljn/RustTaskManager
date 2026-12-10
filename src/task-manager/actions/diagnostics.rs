@@ -34,11 +34,21 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Default)]
 pub struct PromptState {
+    pub access_denied: bool,
     attempted: bool,
 }
 impl PromptState {
-    pub fn should_prompt(&self, on_startup: bool, denied: bool, busy: bool, cached: bool) -> bool {
-        on_startup && denied && !busy && !cached && !self.attempted
+    pub fn can_request(&self, on_startup: bool, elevated: bool) -> bool {
+        on_startup && self.access_denied && !elevated
+    }
+    pub fn should_prompt(
+        &self,
+        on_startup: bool,
+        elevated: bool,
+        busy: bool,
+        cached: bool,
+    ) -> bool {
+        self.can_request(on_startup, elevated) && !busy && !cached && !self.attempted
     }
     pub fn attempted(&mut self) {
         self.attempted = true;
@@ -46,10 +56,16 @@ impl PromptState {
 }
 
 fn invalid() -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, "授权操作响应无效")
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        crate::i18n::text("授权操作响应无效"),
+    )
 }
 fn timed_out() -> io::Error {
-    io::Error::new(io::ErrorKind::TimedOut, "等待授权操作超时，请重试")
+    io::Error::new(
+        io::ErrorKind::TimedOut,
+        crate::i18n::text("等待授权操作超时，请重试"),
+    )
 }
 fn pipe_name(id: &str) -> io::Result<String> {
     if id.len() != 32 || !id.bytes().all(|c| c.is_ascii_hexdigit()) {
@@ -140,32 +156,56 @@ pub fn request(owner: HWND) -> Result<Option<Diagnostics>, ReadError> {
     let local =
         impact::process_sid(unsafe { GetCurrentProcess() }).and_then(|sid| impact::read_xml(&sid));
     match local {
-        Ok(xml) => return parse_reply(&xml).map(Some),
+        Ok(xml) => return parse_reply(xml.as_deref()).map(Some),
         Err(e)
             if e.raw_os_error() == Some(5)
                 && !super::elevation::is_elevated()
-                    .map_err(|e| ReadError::at("核对授权状态失败", e))? => {}
-        Err(e) => return Err(ReadError::at("读取启动诊断失败", e)),
+                    .map_err(|e| ReadError::at(crate::i18n::text("核对授权状态失败"), e))? =>
+            {}
+        Err(e) => return Err(ReadError::at(crate::i18n::text("读取启动诊断失败"), e)),
     }
     exchange(owner, |id| format!("{PREFIX}{id}"))
-        .map_err(|e| ReadError::at("管理员授权后的诊断读取或传输失败", e))?
-        .map(|xml| parse_reply(&xml))
+        .map_err(|e| ReadError::at(crate::i18n::text("管理员授权后的诊断读取或传输失败"), e))?
+        // An empty success payload means the helper found no WDI file for the original user.
+        .map(|xml| parse_reply((!xml.is_empty()).then_some(xml.as_str())))
         .transpose()
 }
 
-fn parse_reply(xml: &str) -> Result<Diagnostics, ReadError> {
-    Diagnostics::from_xml(xml).map_err(|e| ReadError::at("启动诊断已读取，但解析失败", e))
+fn parse_reply(xml: Option<&str>) -> Result<Diagnostics, ReadError> {
+    Diagnostics::from_file(xml)
+        .map_err(|e| ReadError::at(crate::i18n::text("启动诊断已读取，但解析失败"), e))
 }
 
 /// Developer check: uses the same UAC and parsing path, prints no XML or commands.
 pub fn check_mode(args: &[OsString]) -> Option<i32> {
-    if args.len() != 1 || args[0] != "--check-startup-diagnostics" {
+    if args.len() != 1
+        || !matches!(
+            args[0].to_str(),
+            Some("--check-startup-diagnostics" | "--check-startup-impact")
+        )
+    {
         return None;
     }
     Some(match request(null_mut()) {
         Ok(Some(data)) => {
+            if args[0] == "--check-startup-impact" {
+                let mut entries = crate::panels::startup::enumerate().to_vec();
+                data.apply(&mut entries);
+                entries.sort_by(|a, b| a.name.cmp(&b.name));
+                if let Some(report) = crate::panels::startup::impact_report(entries.iter()) {
+                    println!("{report}");
+                }
+                return Some(0);
+            }
             let (records, measured) = data.counts();
-            println!("Startup diagnostics: {records} processes; {measured} complete measurements");
+            let available = if data.usable() {
+                "available"
+            } else {
+                "unmeasured"
+            };
+            println!(
+                "Startup diagnostics: {records} processes; {measured} complete measurements; task impact {available}"
+            );
             0
         }
         Ok(None) => {
@@ -181,6 +221,14 @@ pub fn check_mode(args: &[OsString]) -> Option<i32> {
 
 pub(super) fn exchange(
     owner: HWND,
+    argument: impl FnOnce(&str) -> String,
+) -> io::Result<Option<String>> {
+    exchange_action(owner, false, argument)
+}
+
+pub(super) fn exchange_action(
+    owner: HWND,
+    writing_dump: bool,
     argument: impl FnOnce(&str) -> String,
 ) -> io::Result<Option<String>> {
     let (id, mut pipe) = server()?;
@@ -217,7 +265,25 @@ pub(super) fn exchange(
     if pid == 0 {
         return Err(io::Error::last_os_error());
     }
-    let packet = receive(&mut pipe, pid, process.as_raw_handle())?;
+    let packet = if writing_dump {
+        // Keep the caller's output handle alive until the helper has finished,
+        // including when the transport fails before it duplicates that handle.
+        match receive_until(
+            &mut pipe,
+            pid,
+            process.as_raw_handle(),
+            Instant::now() + Duration::from_secs(30 * 60),
+        ) {
+            Ok(packet) => packet,
+            Err(error) => {
+                drop(pipe);
+                unsafe { WaitForSingleObject(process.as_raw_handle(), INFINITE) };
+                return Err(error);
+            }
+        }
+    } else {
+        receive(&mut pipe, pid, process.as_raw_handle())?
+    };
     let result = decode(&packet);
     // Acknowledgment lets the helper exit. The pipe closes on every error path.
     let _ = pipe.write_all(&[1]);
@@ -262,7 +328,9 @@ fn receive_until(
             }
         }
         if unsafe { WaitForSingleObject(process, 0) } != WAIT_TIMEOUT {
-            return Err(io::Error::other("启动诊断辅助进程已退出，数据未完整返回"));
+            return Err(io::Error::other(crate::i18n::text(
+                "启动诊断辅助进程已退出，数据未完整返回",
+            )));
         }
         thread::sleep(Duration::from_millis(10));
     }
@@ -330,15 +398,34 @@ pub fn helper_mode(args: &[OsString]) -> Option<i32> {
 fn helper(id: &str) -> io::Result<()> {
     let (mut pipe, parent) = connect(id)?;
     let result = impact::process_sid(parent.as_raw_handle())
-        .map_err(|e| io::Error::other(format!("无法识别原用户：{e}")))
+        .map_err(|e| {
+            io::Error::other(crate::local_format!(
+                "无法识别原用户：{e}",
+                "無法識別原使用者：{e}",
+                "Could not identify the original user: {e}"
+            ))
+        })
         .and_then(|sid| {
             impact::read_xml(&sid)
-                .map_err(|e| io::Error::other(format!("读取或解码启动诊断文件失败：{e}")))
+                .map(Option::unwrap_or_default)
+                .map_err(|e| {
+                    io::Error::other(crate::local_format!(
+                        "读取或解码启动诊断文件失败：{e}",
+                        "讀取或解碼啟動診斷檔案失敗：{e}",
+                        "Could not read or decode startup diagnostics: {e}"
+                    ))
+                })
         });
     send_response(&mut pipe, result)
 }
 
 pub(super) fn connect(id: &str) -> io::Result<(File, std::os::windows::io::OwnedHandle)> {
+    connect_with_access(id, 0)
+}
+pub(super) fn connect_with_access(
+    id: &str,
+    access: u32,
+) -> io::Result<(File, std::os::windows::io::OwnedHandle)> {
     if !super::elevation::is_elevated()? {
         return Err(io::Error::from_raw_os_error(5));
     }
@@ -354,7 +441,7 @@ pub(super) fn connect(id: &str) -> io::Result<(File, std::os::windows::io::Owned
     if unsafe { GetNamedPipeServerProcessId(pipe.as_raw_handle(), &mut pid) } == 0 {
         return Err(io::Error::last_os_error());
     }
-    let parent = owned(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) })?;
+    let parent = owned(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | access, 0, pid) })?;
     let mut path = vec![0u16; 32768];
     let mut len = path.len() as u32;
     if unsafe { QueryFullProcessImageNameW(parent.as_raw_handle(), 0, path.as_mut_ptr(), &mut len) }

@@ -1,4 +1,5 @@
 mod charts;
+mod network_dialog;
 mod sidebar;
 
 use std::collections::{BTreeMap, HashMap};
@@ -9,10 +10,6 @@ use std::time::Instant;
 
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::*;
-use windows_sys::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
-};
-use windows_sys::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use super::processes::{Network, Percent, Size, Transfer};
@@ -24,7 +21,6 @@ pub(super) use charts::{CLASS, register};
 pub(super) use sidebar::{DEVICE_ROW_HEIGHT, paint_device_row};
 
 const MAX_CORE_GRAPHS: usize = 256;
-const CF_UNICODETEXT: u32 = 13;
 const COMPOSITION_LABELS: [&str; 4] = ["使用中", "已修改", "备用", "空闲"];
 
 #[derive(Default)]
@@ -41,6 +37,8 @@ type Key = (DeviceKind, Arc<str>);
 pub(super) struct View {
     histories: HashMap<Key, Timelines>,
     cores: Vec<History>,
+    nodes: BTreeMap<u32, (History, History)>,
+    pub(super) numa: bool,
     kernel: History,
     core_kernels: Vec<History>,
     inventory: Vec<(Key, Arc<str>)>,
@@ -50,16 +48,19 @@ pub(super) struct View {
     pub(super) summary: bool,
     show_kernel: bool,
     engine_selection: HashMap<Key, Arc<str>>,
+    engine_slots: HashMap<Key, [Option<Arc<str>>; 4]>,
+    pub(super) graph_rate: crate::sampler::Rate,
     layout_metrics: usize,
 }
 
 impl View {
     pub(super) fn record(&mut self, snapshot: &Snapshot) {
         let Some(time) = snapshot.time else { return };
+        let step = self.graph_rate.interval();
         for device in &snapshot.devices {
             let history = self.histories.entry(key(device)).or_default();
             if let Some(value) = device.value {
-                history.usage.push(time, value);
+                history.usage.push_at(time, value, step);
             }
             for (name, value) in &device.engines {
                 if history.engines.len() < 64 || history.engines.contains_key(name) {
@@ -67,7 +68,7 @@ impl View {
                         .engines
                         .entry(name.clone())
                         .or_default()
-                        .push(time, *value);
+                        .push_at(time, *value, step);
                 }
             }
             let (incoming, outgoing) = if matches!(device.kind, DeviceKind::Gpu | DeviceKind::Npu) {
@@ -79,10 +80,10 @@ impl View {
                 (device.incoming, device.outgoing)
             };
             if let Some(value) = incoming {
-                history.incoming.push(time, value);
+                history.incoming.push_at(time, value, step);
             }
             if let Some(value) = outgoing {
-                history.outgoing.push(time, value);
+                history.outgoing.push_at(time, value, step);
             }
         }
         self.histories.retain(|(kind, id), _| {
@@ -91,19 +92,32 @@ impl View {
                 .iter()
                 .any(|device| device.kind == *kind && device.id == *id)
         });
+        self.engine_selection
+            .retain(|k, _| self.histories.contains_key(k));
+        self.engine_slots
+            .retain(|k, _| self.histories.contains_key(k));
+        self.nodes
+            .retain(|id, _| snapshot.numa.iter().any(|(n, _)| n == id));
+        for &(id, value) in &snapshot.numa {
+            let lines = self.nodes.entry(id).or_default();
+            lines.0.push_at(time, value, step);
+            if let Some((_, kernel)) = snapshot.numa_kernel.iter().find(|(n, _)| *n == id) {
+                lines.1.push_at(time, *kernel, step);
+            }
+        }
         if !snapshot.logical_cpus.is_empty() {
             self.cores.resize_with(
                 snapshot.logical_cpus.len().min(MAX_CORE_GRAPHS),
                 History::default,
             );
             for (line, &usage) in self.cores.iter_mut().zip(&snapshot.logical_cpus) {
-                line.push(time, usage);
+                line.push_at(time, usage, step);
             }
             self.core_kernels
                 .resize_with(self.cores.len(), History::default);
             for (line, &usage) in self.core_kernels.iter_mut().zip(&snapshot.logical_kernel) {
                 if let Some(usage) = usage {
-                    line.push(time, usage);
+                    line.push_at(time, usage, step);
                 }
             }
             if snapshot.logical_kernel.len() == snapshot.logical_cpus.len()
@@ -113,7 +127,7 @@ impl View {
                     .try_fold(0.0, |sum, value| Some(sum + (*value)?))
             {
                 self.kernel
-                    .push(time, total / snapshot.logical_cpus.len() as f64);
+                    .push_at(time, total / snapshot.logical_cpus.len() as f64, step);
             }
         }
     }
@@ -275,7 +289,7 @@ fn draw_device(app: &App) {
                 describe(device, &state.snapshot),
             )
         } else {
-            (String::new(), "正在采集系统数据…".into())
+            (String::new(), crate::i18n::text("正在采集系统数据…").into())
         }
     };
     win::set_text(c.device_title, &title);
@@ -322,11 +336,17 @@ fn readings<'a>(device: &'a Device, snapshot: &Snapshot) -> Vec<(&'a str, String
             let speed = |mhz: u32| format!("{:.2} GHz", f64::from(mhz) / 1000.0);
             let topology = snapshot.cpu_topology;
             vec![
-                ("利用率", usage),
-                ("速度", value(snapshot.cpu_mhz.map(speed))),
-                ("基准速度", value(snapshot.cpu_base_mhz.map(speed))),
+                (crate::i18n::text("利用率"), usage),
                 (
-                    "运行时间",
+                    crate::i18n::text("速度"),
+                    value(snapshot.cpu_mhz.map(speed)),
+                ),
+                (
+                    crate::i18n::text("基准速度"),
+                    value(snapshot.cpu_base_mhz.map(speed)),
+                ),
+                (
+                    crate::i18n::text("运行时间"),
                     format!(
                         "{}:{:02}:{:02}:{:02}",
                         uptime / 86400,
@@ -335,32 +355,44 @@ fn readings<'a>(device: &'a Device, snapshot: &Snapshot) -> Vec<(&'a str, String
                         uptime % 60,
                     ),
                 ),
-                ("进程", snapshot.process_count.to_string()),
-                ("线程", snapshot.thread_count.to_string()),
-                ("句柄", snapshot.handle_count.to_string()),
-                ("插槽", value(topology.map(|info| info.sockets))),
-                ("内核", value(topology.map(|info| info.cores))),
-                ("逻辑处理器", snapshot.logical_count.to_string()),
                 (
-                    "虚拟化",
+                    crate::i18n::text("进程"),
+                    snapshot.process_count.to_string(),
+                ),
+                (crate::i18n::text("线程"), snapshot.thread_count.to_string()),
+                (crate::i18n::text("句柄"), snapshot.handle_count.to_string()),
+                (
+                    crate::i18n::text("插槽"),
+                    value(topology.map(|info| info.sockets)),
+                ),
+                (
+                    crate::i18n::text("内核"),
+                    value(topology.map(|info| info.cores)),
+                ),
+                (
+                    crate::i18n::text("逻辑处理器"),
+                    snapshot.logical_count.to_string(),
+                ),
+                (
+                    crate::i18n::text("虚拟化"),
                     value(topology.map(|info| {
                         if info.virtualization {
-                            "已启用"
+                            crate::i18n::text("已启用")
                         } else {
-                            "已禁用"
+                            crate::i18n::text("已禁用")
                         }
                     })),
                 ),
                 (
-                    "L1 缓存",
+                    crate::i18n::text("L1 缓存"),
                     value(topology.and_then(|info| info.caches[0]).map(size)),
                 ),
                 (
-                    "L2 缓存",
+                    crate::i18n::text("L2 缓存"),
                     value(topology.and_then(|info| info.caches[1]).map(size)),
                 ),
                 (
-                    "L3 缓存",
+                    crate::i18n::text("L3 缓存"),
                     value(topology.and_then(|info| info.caches[2]).map(size)),
                 ),
             ]
@@ -370,7 +402,7 @@ fn readings<'a>(device: &'a Device, snapshot: &Snapshot) -> Vec<(&'a str, String
             let modules = memory.modules.unwrap_or_default();
             vec![
                 (
-                    "使用中",
+                    crate::i18n::text("使用中"),
                     size(
                         memory
                             .composition
@@ -378,12 +410,25 @@ fn readings<'a>(device: &'a Device, snapshot: &Snapshot) -> Vec<(&'a str, String
                     )
                     .to_string(),
                 ),
-                ("可用", size(memory.available).to_string()),
-                ("总内存", size(memory.total).to_string()),
-                ("已提交", size(memory.committed).to_string()),
-                ("提交上限", size(memory.commit_limit).to_string()),
                 (
-                    "已缓存",
+                    crate::i18n::text("已压缩"),
+                    value(memory.compressed.map(size)),
+                ),
+                (
+                    crate::i18n::text("可用"),
+                    size(memory.available).to_string(),
+                ),
+                (crate::i18n::text("总内存"), size(memory.total).to_string()),
+                (
+                    crate::i18n::text("已提交"),
+                    size(memory.committed).to_string(),
+                ),
+                (
+                    crate::i18n::text("提交上限"),
+                    size(memory.commit_limit).to_string(),
+                ),
+                (
+                    crate::i18n::text("已缓存"),
                     size(
                         memory
                             .composition
@@ -391,37 +436,49 @@ fn readings<'a>(device: &'a Device, snapshot: &Snapshot) -> Vec<(&'a str, String
                     )
                     .to_string(),
                 ),
-                ("分页池", size(memory.paged_pool).to_string()),
-                ("非分页池", size(memory.nonpaged_pool).to_string()),
                 (
-                    "硬件保留的内存",
+                    crate::i18n::text("分页池"),
+                    size(memory.paged_pool).to_string(),
+                ),
+                (
+                    crate::i18n::text("非分页池"),
+                    size(memory.nonpaged_pool).to_string(),
+                ),
+                (
+                    crate::i18n::text("硬件保留的内存"),
                     value(memory.hardware_reserved().map(size)),
                 ),
                 (
-                    "速度",
+                    crate::i18n::text("速度"),
                     value(modules.speed.map(|speed| format!("{speed} MT/s"))),
                 ),
                 (
-                    "已使用的插槽",
+                    crate::i18n::text("已使用的插槽"),
                     value(
                         modules
                             .slots
                             .map(|(used, total)| format!("{used} / {total}")),
                     ),
                 ),
-                ("外形规格", value(modules.form_factor)),
+                (crate::i18n::text("外形规格"), value(modules.form_factor)),
             ]
         }
         DeviceKind::Disk => vec![
-            ("活动时间", usage),
+            (crate::i18n::text("活动时间"), usage),
             (
-                "平均响应时间",
+                crate::i18n::text("平均响应时间"),
                 value(device.response_ms.map(|millis| format!("{millis:.1} ms"))),
             ),
-            ("读取速度", value(device.incoming.map(Transfer))),
-            ("写入速度", value(device.outgoing.map(Transfer))),
             (
-                "容量",
+                crate::i18n::text("读取速度"),
+                value(device.incoming.map(Transfer)),
+            ),
+            (
+                crate::i18n::text("写入速度"),
+                value(device.outgoing.map(Transfer)),
+            ),
+            (
+                crate::i18n::text("容量"),
                 value(
                     device
                         .disk
@@ -431,7 +488,7 @@ fn readings<'a>(device: &'a Device, snapshot: &Snapshot) -> Vec<(&'a str, String
                 ),
             ),
             (
-                "已格式化",
+                crate::i18n::text("已格式化"),
                 value(
                     device
                         .disk
@@ -441,27 +498,39 @@ fn readings<'a>(device: &'a Device, snapshot: &Snapshot) -> Vec<(&'a str, String
                 ),
             ),
             (
-                "系统磁盘",
+                crate::i18n::text("系统磁盘"),
                 value(
                     device
                         .disk
                         .as_ref()
                         .and_then(|info| info.system)
-                        .map(|yes| if yes { "是" } else { "否" }),
+                        .map(|yes| {
+                            if yes {
+                                crate::i18n::text("是")
+                            } else {
+                                crate::i18n::text("否")
+                            }
+                        }),
                 ),
             ),
             (
-                "页面文件",
+                crate::i18n::text("页面文件"),
                 value(
                     device
                         .disk
                         .as_ref()
                         .and_then(|info| info.pagefile)
-                        .map(|yes| if yes { "是" } else { "否" }),
+                        .map(|yes| {
+                            if yes {
+                                crate::i18n::text("是")
+                            } else {
+                                crate::i18n::text("否")
+                            }
+                        }),
                 ),
             ),
             (
-                "类型",
+                crate::i18n::text("类型"),
                 value(
                     device
                         .disk
@@ -473,80 +542,111 @@ fn readings<'a>(device: &'a Device, snapshot: &Snapshot) -> Vec<(&'a str, String
         DeviceKind::Network => {
             let info = device.network.as_deref();
             let link = |bits: u64| Network(bits as f64 / 8.0);
-            vec![
-                ("发送", value(device.outgoing.map(Network))),
-                ("接收", value(device.incoming.map(Network))),
-                ("连接类型", value(info.map(|info| info.link_type))),
-                ("适配器名称", value(info.map(|info| &*info.name))),
+            let mut metrics = vec![
                 (
-                    "IPv4 地址",
+                    crate::i18n::text("发送"),
+                    value(device.outgoing.map(Network)),
+                ),
+                (
+                    crate::i18n::text("接收"),
+                    value(device.incoming.map(Network)),
+                ),
+                (
+                    crate::i18n::text("连接类型"),
+                    value(info.map(|info| info.link_type)),
+                ),
+                (
+                    crate::i18n::text("适配器名称"),
+                    value(info.map(|info| &*info.name)),
+                ),
+                (
+                    crate::i18n::text("IPv4 地址"),
                     value(info.map(|info| &*info.ipv4).filter(|text| !text.is_empty())),
                 ),
                 (
-                    "IPv6 地址",
+                    crate::i18n::text("IPv6 地址"),
                     value(info.map(|info| &*info.ipv6).filter(|text| !text.is_empty())),
                 ),
                 (
-                    "物理地址",
+                    crate::i18n::text("物理地址"),
                     value(
                         info.map(|info| &*info.physical_address)
                             .filter(|text| !text.is_empty()),
                     ),
                 ),
                 (
-                    "发送链接速度",
+                    crate::i18n::text("发送链接速度"),
                     value(info.and_then(|info| info.transmit_link).map(link)),
                 ),
                 (
-                    "接收链接速度",
+                    crate::i18n::text("接收链接速度"),
                     value(info.and_then(|info| info.receive_link).map(link)),
                 ),
-            ]
+            ];
+            if info.is_some_and(|nic| nic.link_type == "Wi-Fi") {
+                metrics.push(("SSID", value(device.wifi.as_ref().map(|(ssid, _)| ssid))));
+                metrics.push((
+                    crate::i18n::text("信号强度"),
+                    value(
+                        device
+                            .wifi
+                            .as_ref()
+                            .map(|(_, quality)| format!("{quality}%")),
+                    ),
+                ));
+            }
+            metrics
         }
         DeviceKind::Gpu | DeviceKind::Npu => {
             let (dedicated, shared) = if device.kind == DeviceKind::Npu {
-                ("专用 NPU 内存", "共享 NPU 内存")
+                (
+                    crate::i18n::text("专用 NPU 内存"),
+                    crate::i18n::text("共享 NPU 内存"),
+                )
             } else {
-                ("专用 GPU 内存", "共享 GPU 内存")
+                (
+                    crate::i18n::text("专用 GPU 内存"),
+                    crate::i18n::text("共享 GPU 内存"),
+                )
             };
             let mut metrics = Vec::with_capacity(9);
             let info = device.accelerator.as_deref();
             metrics.extend([
-                ("利用率", usage),
+                (crate::i18n::text("利用率"), usage),
                 (dedicated, value(device.dedicated.map(size))),
                 (shared, value(device.shared.map(size))),
                 (
-                    "专用内存容量",
+                    crate::i18n::text("专用内存容量"),
                     value(info.and_then(|info| info.dedicated_capacity).map(size)),
                 ),
                 (
-                    "共享内存容量",
+                    crate::i18n::text("共享内存容量"),
                     value(info.and_then(|info| info.shared_capacity).map(size)),
                 ),
                 (
-                    "驱动程序版本",
+                    crate::i18n::text("驱动程序版本"),
                     value(info.and_then(|info| info.driver_version.as_deref())),
                 ),
                 (
-                    "驱动程序模型",
+                    crate::i18n::text("驱动程序模型"),
                     value(info.and_then(|info| info.driver_model.as_deref())),
                 ),
                 (
-                    "驱动程序日期",
+                    crate::i18n::text("驱动程序日期"),
                     value(info.and_then(|info| info.driver_date.as_deref())),
                 ),
                 (
-                    "Direct3D 功能级别",
+                    crate::i18n::text("Direct3D 功能级别"),
                     value(info.and_then(|info| info.feature_level.as_deref())),
                 ),
                 (
-                    "物理位置",
+                    crate::i18n::text("物理位置"),
                     value(info.and_then(|info| info.location.as_deref())),
                 ),
             ]);
             if device.kind == DeviceKind::Gpu {
                 metrics.push((
-                    "温度",
+                    crate::i18n::text("温度"),
                     value(device.temperature.map(|t| format!("{t:.1} °C"))),
                 ));
             }
@@ -564,14 +664,21 @@ fn describe(device: &Device, snapshot: &Snapshot) -> String {
         let _ = write!(text, "{label}  {value}");
     }
     if device.kind == DeviceKind::Memory {
-        text.push_str("\r\n内存组合");
+        text.push_str(crate::i18n::text("\r\n内存组合"));
         if let Some(composition) = snapshot.memory.composition {
-            for (label, bytes) in COMPOSITION_LABELS.into_iter().zip(composition.bytes()) {
+            for (label, bytes) in COMPOSITION_LABELS
+                .map(crate::i18n::text)
+                .into_iter()
+                .zip(composition.bytes())
+            {
                 let _ = write!(text, "\r\n{label}  {}", Size(bytes as f64));
             }
         } else {
             text.push_str("  —");
         }
+    }
+    for (label, value) in network_dialog::counters(device) {
+        let _ = write!(text, "\r\n{label}  {value}");
     }
     if matches!(device.kind, DeviceKind::Gpu | DeviceKind::Npu) {
         for (engine, usage) in &device.engines {
@@ -661,8 +768,8 @@ pub(super) fn paint_metrics(app: &App, dc: HDC, rect: RECT) {
         let left = rect.left + index % columns * cell_width;
         let right = left + cell_width - s(if compact { 7 } else { 12 });
         let top = rect.top + s(index / columns * row_height);
-        let label = if compact && *label == "硬件保留的内存" {
-            "硬件保留"
+        let label = if compact && *label == crate::i18n::text("硬件保留的内存") {
+            crate::i18n::text("硬件保留")
         } else {
             label
         };
@@ -688,7 +795,10 @@ pub(super) fn paint_metrics(app: &App, dc: HDC, rect: RECT) {
                 right,
                 bottom: top + s(row_height - 4),
             },
-            if matches!(label, "驱动程序版本" | "驱动程序日期" | "物理位置") {
+            if ["驱动程序版本", "驱动程序日期", "物理位置"]
+                .map(crate::i18n::text)
+                .contains(&label)
+            {
                 app.strong_font.get()
             } else {
                 readings_font
@@ -705,6 +815,7 @@ pub(super) fn context(app: &App, (mut x, mut y): (i32, i32)) {
         return;
     };
     let cpu = device.kind == DeviceKind::Cpu;
+    let network = device.kind == DeviceKind::Network;
     let accelerator = matches!(device.kind, DeviceKind::Gpu | DeviceKind::Npu);
     let device_key = key(device);
     let engines: Vec<_> = state
@@ -715,6 +826,8 @@ pub(super) fn context(app: &App, (mut x, mut y): (i32, i32)) {
         .unwrap_or_default();
     let chosen = state.performance.engine_selection.get(&device_key).cloned();
     let per_cpu = state.performance.per_cpu;
+    let numa = state.performance.numa;
+    let has_nodes = state.performance.nodes.len() > 1;
     let show_kernel = state.performance.show_kernel;
     let summary = state.performance.summary;
     drop(state);
@@ -728,16 +841,34 @@ pub(super) fn context(app: &App, (mut x, mut y): (i32, i32)) {
     if cpu {
         if let Some(command) = app.menu_choice(
             &[
-                (GRAPH, "显示逻辑处理器", checked(per_cpu)),
-                (399, "显示内核时间", checked(show_kernel)),
-                (COPY, "复制", 0),
-                (SUMMARY, "图形摘要视图", checked(summary)),
+                (
+                    397,
+                    crate::i18n::text("总体利用率"),
+                    checked(!per_cpu && !numa),
+                ),
+                (GRAPH, crate::i18n::text("显示逻辑处理器"), checked(per_cpu)),
+                (
+                    398,
+                    crate::i18n::text("NUMA 节点"),
+                    checked(numa) | if has_nodes { 0 } else { MF_GRAYED },
+                ),
+                (399, crate::i18n::text("显示内核时间"), checked(show_kernel)),
+                (COPY, crate::i18n::text("复制"), 0),
+                (SUMMARY, crate::i18n::text("图形摘要视图"), checked(summary)),
             ],
             x,
             y,
             TPM_LEFTALIGN,
         ) {
-            if command == 399 {
+            if matches!(command, 397 | 398) {
+                let mut s = app.state.borrow_mut();
+                s.performance.numa = command == 398;
+                s.performance.per_cpu = false;
+                drop(s);
+                if let Some(c) = app.controls.get() {
+                    unsafe { InvalidateRect(c.graph, null(), 0) };
+                }
+            } else if command == 399 {
                 app.state.borrow_mut().performance.show_kernel = !show_kernel;
                 if let Some(controls) = app.controls.get() {
                     unsafe { InvalidateRect(controls.graph, null(), 0) };
@@ -748,9 +879,13 @@ pub(super) fn context(app: &App, (mut x, mut y): (i32, i32)) {
         }
     } else if accelerator && !engines.is_empty() {
         let mut entries = vec![
-            (COPY, "复制", 0),
-            (SUMMARY, "图形摘要视图", checked(summary)),
-            (400, "多个引擎", checked(chosen.is_none())),
+            (COPY, crate::i18n::text("复制"), 0),
+            (SUMMARY, crate::i18n::text("图形摘要视图"), checked(summary)),
+            (
+                400,
+                crate::i18n::text("多个引擎"),
+                checked(chosen.is_none()),
+            ),
         ];
         entries.extend(engines.iter().enumerate().map(|(index, name)| {
             (
@@ -780,18 +915,22 @@ pub(super) fn context(app: &App, (mut x, mut y): (i32, i32)) {
             _ => {}
         }
     } else {
-        if let Some(command) = app.menu_choice(
-            &[
-                (COPY, "复制", 0),
-                (SUMMARY, "图形摘要视图", checked(summary)),
-            ],
-            x,
-            y,
-            TPM_LEFTALIGN,
-        ) {
+        let mut entries = vec![
+            (COPY, crate::i18n::text("复制"), 0),
+            (SUMMARY, crate::i18n::text("图形摘要视图"), checked(summary)),
+        ];
+        if network {
+            entries.push((
+                network_dialog::SHOW,
+                crate::i18n::text("查看网络详细信息…"),
+                0,
+            ));
+        }
+        if let Some(command) = app.menu_choice(&entries, x, y, TPM_LEFTALIGN) {
             match command {
                 COPY => copy(app),
                 SUMMARY => app.command(SUMMARY, 0),
+                network_dialog::SHOW => network_dialog::show(app, &device_key),
                 _ => {}
             }
         }
@@ -804,31 +943,11 @@ pub(super) fn copy(app: &App) {
         let Some(device) = state.performance.device(&state.snapshot) else {
             return;
         };
-        wide(&format!(
+        format!(
             "{}\r\n{}",
             device_heading(device, &state.snapshot),
             describe(device, &state.snapshot)
-        ))
+        )
     };
-    let memory = unsafe { GlobalAlloc(GMEM_MOVEABLE, std::mem::size_of_val(text.as_slice())) };
-    if memory.is_null() {
-        return;
-    }
-    let pointer = unsafe { GlobalLock(memory) }.cast::<u16>();
-    let mut transferred = false;
-    if !pointer.is_null() {
-        unsafe {
-            pointer.copy_from_nonoverlapping(text.as_ptr(), text.len());
-            GlobalUnlock(memory);
-            if OpenClipboard(app.window.get()) != 0 {
-                if EmptyClipboard() != 0 {
-                    transferred = !SetClipboardData(CF_UNICODETEXT, memory).is_null();
-                }
-                CloseClipboard();
-            }
-        }
-    }
-    if !transferred {
-        unsafe { GlobalFree(memory) };
-    }
+    win::copy_text(app.window.get(), &text);
 }

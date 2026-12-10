@@ -27,6 +27,7 @@ const MAX_TRACKED_IDS: usize = 8192;
 pub struct Bytes {
     pub disk: HashMap<u32, u64>,
     pub network: HashMap<u32, TransferCounters>,
+    pub total_disk_bytes: u128,
 }
 
 #[derive(Default)]
@@ -125,6 +126,7 @@ impl Trace {
         }
         let mut data = self.data.lock().unwrap();
         bytes.disk.clear();
+        bytes.total_disk_bytes = 0;
         bytes.network.clear();
         std::mem::swap(&mut data.bytes, bytes);
         data.thread_pids.clear();
@@ -164,21 +166,22 @@ fn read_u32(bytes: &[u8], offset: usize) -> Option<u32> {
 }
 
 fn disk_event(bytes: &[u8], version: u8, pointer_size: usize) -> Option<(u32, u32)> {
-    if version < 3 {
+    if version != 3 || !matches!(pointer_size, 4 | 8) {
         return None;
     }
     // DiskIo read/write v3 has two pointer-sized fields before HighResResponseTime.
-    Some((read_u32(bytes, 32 + 2 * pointer_size)?, read_u32(bytes, 8)?))
+    let time = 24 + 2 * pointer_size;
+    Some((read_u32(bytes, time + 8)?, read_u32(bytes, 8)?))
 }
 
-fn add(map: &mut HashMap<u32, u64>, id: u32, bytes: u32) {
-    if bytes == 0 || id == 0 {
+fn add(map: &mut HashMap<u32, u64>, id: u32, value: u64) {
+    if value == 0 || id == 0 {
         return;
     }
     if let Some(total) = map.get_mut(&id) {
-        *total = total.saturating_add(u64::from(bytes));
+        *total = total.saturating_add(value);
     } else if map.len() < MAX_TRACKED_IDS {
-        map.insert(id, u64::from(bytes));
+        map.insert(id, value);
     }
 }
 
@@ -224,6 +227,8 @@ unsafe extern "system" fn receive(record: *mut EVENT_RECORD) {
             return;
         };
         let mut data = data.lock().unwrap();
+        // Keep unresolvable requests in the denominator, not in another PID's share.
+        data.bytes.total_disk_bytes += u128::from(bytes);
         let pid = if let Some(cached) = data.thread_pids.get(&tid) {
             *cached
         } else if data.thread_pids.len() < MAX_TRACKED_IDS {
@@ -237,7 +242,7 @@ unsafe extern "system" fn receive(record: *mut EVENT_RECORD) {
             None
         };
         if let Some(pid) = pid {
-            add(&mut data.bytes.disk, pid, bytes);
+            add(&mut data.bytes.disk, pid, u64::from(bytes));
         }
     }
 }

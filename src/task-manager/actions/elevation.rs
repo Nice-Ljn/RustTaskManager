@@ -51,7 +51,7 @@ pub fn launch_page(args: impl IntoIterator<Item = std::ffi::OsString>) -> io::Re
     if args.next().is_some() || page.is_none() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "启动参数无效：使用 --page=0 到 --page=7",
+            crate::i18n::text("启动参数无效：使用 --page=0 到 --page=7"),
         ));
     }
     Ok(page)

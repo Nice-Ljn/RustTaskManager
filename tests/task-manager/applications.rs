@@ -1,5 +1,31 @@
 use super::*;
 
+#[test]
+fn searching_secondary_window_titles_does_not_duplicate_process_resources() {
+    let p = Process {
+        id: ProcessId {
+            pid: 17,
+            started: 10,
+        },
+        group: Group::App,
+        windows: vec![(1, "Editor".into()), (2, "Second Document".into())],
+        memory: Some(123),
+        ..Default::default()
+    };
+    let mut apps = Applications::default();
+    let mut rows = Vec::new();
+    apps.rebuild(
+        &mut rows,
+        &[p],
+        Sort::default(),
+        "second",
+        false,
+        &[false; 3],
+    );
+    assert_eq!(rows, [Row::Process(0)]);
+    assert_eq!(apps.items[0].summary.memory, Some(123));
+}
+
 fn process(pid: u32, parent: u32, name: &str, key: &str, window: bool) -> Process {
     Process {
         id: ProcessId {

@@ -11,11 +11,13 @@ use windows_sys::Win32::System::RemoteDesktop::{
 
 use crate::model::Process;
 use crate::win::{from_wide, owned_wide};
+mod names;
 
 #[derive(Clone)]
 pub struct User {
     pub id: u32,
     pub account: Arc<str>,
+    pub name: Arc<str>,
     pub session: Arc<str>,
     pub client: Arc<str>,
     pub status: &'static str,
@@ -42,7 +44,7 @@ impl<T> Drop for Allocation<T> {
     }
 }
 
-pub fn enumerate(processes: &[Process]) -> io::Result<Vec<User>> {
+pub fn enumerate(processes: &[Process], full_account_name: bool) -> io::Result<Vec<User>> {
     let mut pointer = null_mut::<WTS_SESSION_INFOW>();
     let mut count = 0;
     if unsafe { WTSEnumerateSessionsW(null_mut(), 0, 1, &mut pointer, &mut count) } == 0 {
@@ -55,6 +57,7 @@ pub fn enumerate(processes: &[Process]) -> io::Result<Vec<User>> {
         return Ok(Vec::new());
     }
     let data = Allocation(pointer);
+    let computer = names::computer_name();
     let rows = unsafe { std::slice::from_raw_parts(data.0, count as usize) };
     Ok(rows
         .iter()
@@ -64,25 +67,27 @@ pub fn enumerate(processes: &[Process]) -> io::Result<Vec<User>> {
             if username.is_empty() || id == 0 {
                 return None;
             }
-            let account = text(id, WTSDomainName)
-                .filter(|domain| !domain.is_empty())
-                .map_or_else(
-                    || username.clone(),
-                    |domain| format!("{domain}\\{username}"),
-                );
+            let domain = text(id, WTSDomainName).unwrap_or_default();
+            let account = if domain.is_empty() {
+                username.clone()
+            } else {
+                format!("{domain}\\{username}")
+            };
+            let name = names::display(&username, &domain, &computer, full_account_name);
             let mut user = User {
                 id,
                 account: account.into(),
+                name: name.into(),
                 session: unsafe { owned_wide(row.pWinStationName) }.into(),
                 client: text(id, WTSClientName).unwrap_or_default().into(),
                 status: if row.State == WTSActive {
-                    "活动"
+                    crate::i18n::text("活动")
                 } else if row.State == WTSConnected {
-                    "已连接"
+                    crate::i18n::text("已连接")
                 } else if row.State == WTSDisconnected {
-                    "已断开"
+                    crate::i18n::text("已断开")
                 } else {
-                    "等待连接"
+                    crate::i18n::text("等待连接")
                 },
                 count: 0,
                 cpu: None,
@@ -129,7 +134,7 @@ fn text(id: u32, kind: WTS_INFO_CLASS) -> Option<String> {
     }))
 }
 
-fn logon_time(id: u32) -> Option<i64> {
+pub(crate) fn logon_time(id: u32) -> Option<i64> {
     let mut pointer = null_mut::<u16>();
     let mut bytes = 0;
     if unsafe {
@@ -171,7 +176,7 @@ fn validate(user: &User) -> io::Result<()> {
     if user.logon_time.is_none() || user.logon_time != logon_time(id) {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
-            "无法验证原用户会话",
+            crate::i18n::text("无法验证原用户会话"),
         ));
     }
     Ok(())
@@ -185,6 +190,52 @@ pub fn current_session() -> Option<u32> {
         .then_some(id)
 }
 
+pub fn can_switch_account(user: &User) -> bool {
+    user.logon_time.is_some()
+        && current_session().is_some_and(|current| current != user.id)
+        && !fast_switching_hidden()
+}
+
+fn fast_switching_hidden() -> bool {
+    use windows_sys::Win32::System::Registry::*;
+    let mut policy = 0u32;
+    let mut bytes = size_of_val(&policy) as u32;
+    unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            windows_sys::w!("SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System"),
+            windows_sys::w!("HideFastUserSwitching"),
+            RRF_RT_REG_DWORD | RRF_SUBKEY_WOW6464KEY,
+            null_mut(),
+            (&mut policy as *mut u32).cast(),
+            &mut bytes,
+        ) == 0
+            && policy != 0
+    }
+}
+
+pub fn switch_account(user: &User) -> io::Result<()> {
+    validate(user)?;
+    if !can_switch_account(user) {
+        return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+    }
+    type Switch = unsafe extern "system" fn(windows_sys::Win32::Foundation::HANDLE, u32) -> u8;
+    let library = crate::win::SystemLibrary::load(windows_sys::w!("winsta.dll"))
+        .ok_or_else(io::Error::last_os_error)?;
+    let switch: Switch = unsafe {
+        std::mem::transmute(
+            library
+                .symbol(c"WinStationConnectAndLockDesktop")
+                .ok_or_else(io::Error::last_os_error)?,
+        )
+    };
+    if unsafe { switch(null_mut(), user.id) } == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
 pub fn connect(user: &User, password: &[u16]) -> io::Result<()> {
     use windows_sys::Win32::System::RemoteDesktop::WTSConnectSessionW;
     validate(user)?;
@@ -192,7 +243,7 @@ pub fn connect(user: &User, password: &[u16]) -> io::Result<()> {
     if current == user.id || password.last() != Some(&0) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "无效的会话连接请求",
+            crate::i18n::text("无效的会话连接请求"),
         ));
     }
     if unsafe { WTSConnectSessionW(user.id, current, password.as_ptr(), 0) } == 0 {
@@ -209,9 +260,12 @@ pub fn send_message(user: &User, message: &[u16]) -> io::Result<()> {
     };
     validate(user)?;
     if message.last() != Some(&0) || message.len() < 2 || message.len() > 16385 {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "请输入消息"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            crate::i18n::text("请输入消息"),
+        ));
     }
-    let title = crate::win::wide("任务管理器");
+    let title = crate::win::wide(crate::i18n::text("任务管理器"));
     let mut response = 0;
     if unsafe {
         WTSSendMessageW(

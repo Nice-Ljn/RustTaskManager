@@ -9,5 +9,6 @@ fn disk_payload_reads_the_issuing_thread_and_transfer_size() {
         assert_eq!(disk_event(&bytes, 3, pointer_size), Some((51, 4096)));
         assert_eq!(disk_event(&bytes[..offset], 3, pointer_size), None);
         assert_eq!(disk_event(&bytes, 2, pointer_size), None);
+        assert_eq!(disk_event(&bytes, 4, pointer_size), None);
     }
 }

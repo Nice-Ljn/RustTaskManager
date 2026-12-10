@@ -5,19 +5,82 @@ use windows_sys::Win32::System::Registry::*;
 use super::{Page, registry::Key};
 use crate::sampler::Rate;
 
-const PATH: &str = "Software\\RustTaskManager";
-
-pub fn load_detail_columns() -> u64 {
-    let mut bytes = [0; 8];
-    Key::open(HKEY_CURRENT_USER, PATH, KEY_QUERY_VALUE | KEY_WOW64_64KEY)
-        .and_then(|key| key.read("DetailColumnsV1", RRF_RT_REG_QWORD, &mut bytes))
-        .ok()
-        .filter(|&size| size == bytes.len())
-        .map_or(0, |_| u64::from_le_bytes(bytes))
+#[cfg(not(test))]
+fn settings_path() -> &'static str {
+    r"Software\RustTaskManager"
 }
 
-pub fn save_detail_columns(mask: u64) -> io::Result<()> {
-    Key::create(HKEY_CURRENT_USER, PATH)?.write("DetailColumnsV1", REG_QWORD, &mask.to_le_bytes())
+#[cfg(test)]
+pub(crate) fn settings_path() -> &'static str {
+    static PATH: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        format!(
+            r"Software\RustTaskManager\Tests\Preferences-{}",
+            std::process::id()
+        )
+    });
+    &PATH
+}
+
+fn cutoff_key(all: bool) -> &'static str {
+    if all {
+        "SystemHistoryAllSince"
+    } else {
+        "SystemHistoryUserSince"
+    }
+}
+
+fn column_key(page: Page) -> &'static str {
+    match page {
+        Page::Processes => "ProcessColumnsV1",
+        Page::Details => "DetailColumnsV1",
+        Page::Startup => "StartupColumnsV1",
+        Page::Users => "UserColumnsV1",
+        Page::History => "HistoryColumnsV1",
+        Page::Services => "ServiceColumnsV1",
+        _ => unreachable!("not a table page"),
+    }
+}
+
+pub fn reset() -> io::Result<()> {
+    reset_in(&Key::create(HKEY_CURRENT_USER, settings_path())?)
+}
+
+fn reset_in(key: &Key) -> io::Result<()> {
+    for page in [
+        Page::Processes,
+        Page::Details,
+        Page::Services,
+        Page::Startup,
+        Page::Users,
+        Page::History,
+    ] {
+        key.remove_value(column_key(page))?;
+    }
+    for name in [cutoff_key(false), cutoff_key(true), "Preferences"] {
+        key.remove_value(name)?;
+    }
+    Ok(())
+}
+
+pub fn load_columns(page: Page) -> u64 {
+    let mut bytes = [0; 8];
+    Key::open(
+        HKEY_CURRENT_USER,
+        settings_path(),
+        KEY_QUERY_VALUE | KEY_WOW64_64KEY,
+    )
+    .and_then(|key| key.read(column_key(page), RRF_RT_REG_QWORD, &mut bytes))
+    .ok()
+    .filter(|&size| size == bytes.len())
+    .map_or(0, |_| u64::from_le_bytes(bytes))
+}
+
+pub fn save_columns(page: Page, mask: u64) -> io::Result<()> {
+    Key::create(HKEY_CURRENT_USER, settings_path())?.write(
+        column_key(page),
+        REG_QWORD,
+        &mask.to_le_bytes(),
+    )
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -48,6 +111,43 @@ impl Theme {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct KernelDumpOptions {
+    pub abort_on_pressure: bool,
+    pub hypervisor_pages: bool,
+    pub nonessential_pages: bool,
+    pub user_pages: bool,
+}
+
+impl Default for KernelDumpOptions {
+    fn default() -> Self {
+        Self {
+            abort_on_pressure: true,
+            hypervisor_pages: false,
+            nonessential_pages: false,
+            user_pages: false,
+        }
+    }
+}
+
+impl KernelDumpOptions {
+    pub(crate) fn bits(self) -> u8 {
+        u8::from(self.abort_on_pressure)
+            | u8::from(self.hypervisor_pages) << 1
+            | u8::from(self.nonessential_pages) << 2
+            | u8::from(self.user_pages) << 3
+    }
+
+    pub(crate) fn from_bits(bits: u8) -> Option<Self> {
+        (bits <= 0x0f).then_some(Self {
+            abort_on_pressure: bits & 1 != 0,
+            hypervisor_pages: bits & 2 != 0,
+            nonessential_pages: bits & 4 != 0,
+            user_pages: bits & 8 != 0,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Preferences {
     pub start_page: Page,
     pub rate: Rate,
@@ -59,6 +159,9 @@ pub struct Preferences {
     pub minimize_on_use: bool,
     pub hide_when_minimized: bool,
     pub confirm_efficiency: bool,
+    pub full_account_name: bool,
+    pub history_all_processes: bool,
+    pub kernel_dump: KernelDumpOptions,
     pub theme: Theme,
 }
 
@@ -75,6 +178,9 @@ impl Default for Preferences {
             minimize_on_use: false,
             hide_when_minimized: false,
             confirm_efficiency: false,
+            full_account_name: false,
+            history_all_processes: false,
+            kernel_dump: KernelDumpOptions::default(),
             theme: Theme::Light,
         }
     }
@@ -82,23 +188,29 @@ impl Default for Preferences {
 
 impl Preferences {
     pub fn load() -> Self {
-        let mut data = [0; 5];
-        let key = Key::open(HKEY_CURRENT_USER, PATH, KEY_QUERY_VALUE | KEY_WOW64_64KEY);
-        if key
-            .and_then(|key| key.read("Preferences", RRF_RT_REG_BINARY, &mut data))
-            .is_ok_and(|size| size == data.len())
+        let mut data = [0; 7];
+        let key = Key::open(
+            HKEY_CURRENT_USER,
+            settings_path(),
+            KEY_QUERY_VALUE | KEY_WOW64_64KEY,
+        );
+        if let Ok(size) = key.and_then(|key| key.read("Preferences", RRF_RT_REG_BINARY, &mut data))
         {
-            Self::decode(data)
+            Self::decode(&data[..size])
         } else {
             Self::default()
         }
     }
 
     pub fn save(self) -> io::Result<()> {
-        Key::create(HKEY_CURRENT_USER, PATH)?.write("Preferences", REG_BINARY, &self.encode())
+        Key::create(HKEY_CURRENT_USER, settings_path())?.write(
+            "Preferences",
+            REG_BINARY,
+            &self.encode(),
+        )
     }
 
-    fn encode(self) -> [u8; 5] {
+    fn encode(self) -> [u8; 7] {
         let flags = u8::from(self.grouped)
             | u8::from(self.topmost) << 1
             | u8::from(self.acrylic) << 2
@@ -108,18 +220,27 @@ impl Preferences {
             | u8::from(self.confirm_efficiency) << 6
             | u8::from(self.local_history) << 7;
         [
-            1,
+            2,
             self.start_page as u8,
             self.rate as u8,
             flags,
             self.theme as u8,
+            u8::from(self.full_account_name) | u8::from(self.history_all_processes) << 1,
+            self.kernel_dump.bits(),
         ]
     }
 
-    fn decode([version, page, rate, flags, theme]: [u8; 5]) -> Self {
-        if version != 1 {
-            return Self::default();
-        }
+    fn decode(data: &[u8]) -> Self {
+        let (display, kernel_dump) = match data {
+            // Before v2 both the qualified account name and all process history were always shown.
+            [1, _, _, _, _] => (3, KernelDumpOptions::default()),
+            [2, _, _, _, _, display, dump] => (
+                *display,
+                KernelDumpOptions::from_bits(*dump).unwrap_or_default(),
+            ),
+            _ => return Self::default(),
+        };
+        let [page, rate, flags, theme] = [data[1], data[2], data[3], data[4]];
         Self {
             start_page: Page::from_index(page as usize).unwrap_or_default(),
             rate: Rate::ALL.get(rate as usize).copied().unwrap_or_default(),
@@ -131,6 +252,9 @@ impl Preferences {
             minimize_on_use: flags & 16 != 0,
             hide_when_minimized: flags & 32 != 0,
             confirm_efficiency: flags & 64 != 0,
+            full_account_name: display & 1 != 0,
+            history_all_processes: display & 2 != 0,
+            kernel_dump,
             theme: [Theme::System, Theme::Light, Theme::Dark]
                 .get(theme as usize)
                 .copied()

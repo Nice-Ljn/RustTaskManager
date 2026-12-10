@@ -21,12 +21,40 @@ use crate::panels::{Page, PanelData, history::Mode};
 use crate::sampler::Snapshot;
 use crate::win::wide;
 use data::{EXTRA_DETAILS, Field, Record, Row, Target, columns};
-pub(super) use menu::GOTO_SERVICES;
+pub(super) use menu::{GOTO_SERVICES, access_key};
 
 pub(super) use menu::{GOTO_DETAILS, append_options, command, context, primary, primary_label};
 
 const COLUMN_START: u16 = 200;
-const COLUMN_END: u16 = COLUMN_START + EXTRA_DETAILS.len() as u16 - 1;
+// The low bits retain the existing Details extra-column preference format.
+const DETAIL_BASE: usize = 56;
+const _: () = assert!(EXTRA_DETAILS.len() <= DETAIL_BASE);
+
+fn column_options(page: Page) -> impl Iterator<Item = (usize, Field, bool)> {
+    columns(page)
+        .iter()
+        .copied()
+        .skip(1)
+        .enumerate()
+        .map(move |(i, field)| {
+            let bit = match (page, field) {
+                (Page::Details, _) => DETAIL_BASE + i,
+                // Keep saved column choices when presenting disk before CPU.
+                (Page::Startup, Field::StartupCpu) => 3,
+                (Page::Startup, Field::StartupDisk) => 4,
+                _ => i,
+            };
+            (bit, field, page != Page::Startup || i < 3)
+        })
+        .chain(
+            EXTRA_DETAILS
+                .iter()
+                .copied()
+                .enumerate()
+                .filter(move |_| page == Page::Details)
+                .map(|(i, field)| (i, field, false)),
+        )
+}
 
 #[derive(Clone, Copy)]
 struct Sort {
@@ -45,10 +73,9 @@ impl Default for Sort {
 
 pub(super) struct View {
     rows: Vec<Row>,
-    pub(super) search: [String; Page::ALL.len()],
     sort: [Sort; Page::ALL.len()],
     columns: Vec<Field>,
-    extra: [bool; EXTRA_DETAILS.len()],
+    masks: [u64; Page::ALL.len()],
     expanded: HashSet<u32>,
 }
 
@@ -56,10 +83,9 @@ impl Default for View {
     fn default() -> Self {
         Self {
             rows: Vec::new(),
-            search: Default::default(),
             sort: [Sort::default(); Page::ALL.len()],
             columns: Vec::new(),
-            extra: [false; EXTRA_DETAILS.len()],
+            masks: [0; Page::ALL.len()],
             expanded: HashSet::new(),
         }
     }
@@ -67,8 +93,25 @@ impl Default for View {
 
 impl View {
     pub(super) fn load_columns(&mut self) {
-        let mask = crate::panels::preferences::load_detail_columns();
-        self.extra = std::array::from_fn(|index| mask & (1u64 << index) != 0);
+        for page in Page::ALL {
+            if !columns(page).is_empty() {
+                self.masks[page as usize] = crate::panels::preferences::load_columns(page);
+            }
+        }
+    }
+
+    fn configure(&mut self, page: Page) {
+        let mask = self.masks[page as usize];
+        self.columns.clear();
+        self.columns.extend(columns(page).first().copied());
+        self.columns.extend(
+            column_options(page).filter_map(|(i, field, default)| {
+                (default ^ (mask & (1 << i) != 0)).then_some(field)
+            }),
+        );
+        if !self.columns.contains(&self.sort[page as usize].field) {
+            self.sort[page as usize] = Sort::default();
+        }
     }
 }
 
@@ -88,17 +131,7 @@ pub(super) fn set_page(app: &App, page: Page) {
     {
         let mut state = app.state.borrow_mut();
         state.tables.rows.clear();
-        state.tables.columns.clear();
-        state.tables.columns.extend_from_slice(columns(page));
-        if page == Page::Details {
-            let view = &mut state.tables;
-            view.columns.extend(
-                EXTRA_DETAILS
-                    .iter()
-                    .zip(view.extra)
-                    .filter_map(|(&column, enabled)| enabled.then_some(column)),
-            );
-        }
+        state.tables.configure(page);
     }
     clear_selection(list);
     send(list, LVM_SETITEMCOUNT, 0, 0);
@@ -114,14 +147,8 @@ fn setup_columns(app: &App) {
             break;
         }
     }
-    let mut fields = [Field::Name; 32];
-    let count = {
-        let state = app.state.borrow();
-        let columns = &state.tables.columns;
-        fields[..columns.len()].copy_from_slice(columns);
-        columns.len()
-    };
-    for (index, field) in fields.into_iter().take(count).enumerate() {
+    let fields = app.state.borrow().tables.columns.clone();
+    for (index, field) in fields.into_iter().enumerate() {
         let mut title = wide(field.title());
         let item = LVCOLUMNW {
             mask: LVCF_FMT | LVCF_TEXT | LVCF_WIDTH | LVCF_SUBITEM,
@@ -210,7 +237,13 @@ pub(super) fn refresh(app: &App, selected: Option<&Target>, reveal: bool) {
     let (count, row) = {
         let mut state = app.state.borrow_mut();
         let state = &mut *state;
-        rebuild(&mut state.tables, state.page, &state.snapshot);
+        rebuild(
+            &mut state.tables,
+            state.page,
+            &state.snapshot,
+            state.preferences.history_all_processes,
+            state.search.trim(),
+        );
         let view = &state.tables;
         let row = selected.and_then(|selected| {
             view.rows.iter().position(|row| {
@@ -239,6 +272,10 @@ pub(super) fn refresh(app: &App, selected: Option<&Target>, reveal: bool) {
     app.button_state();
 }
 
+pub(super) fn reveal_process(app: &App, process: Process) {
+    refresh(app, Some(&Target::Process(Box::new(process))), true);
+}
+
 fn clear_selection(list: HWND) {
     if let Some(index) = processes::selected_index(list) {
         let item = LVITEMW {
@@ -249,8 +286,13 @@ fn clear_selection(list: HWND) {
     }
 }
 
-fn rebuild(view: &mut View, page: Page, snapshot: &Snapshot) {
-    let query = &view.search[page as usize];
+fn rebuild(
+    view: &mut View,
+    page: Page,
+    snapshot: &Snapshot,
+    history_all_processes: bool,
+    query: &str,
+) {
     let pid = query.parse().ok();
     let sort = view.sort[page as usize];
     let count = match &snapshot.panel {
@@ -273,6 +315,11 @@ fn rebuild(view: &mut View, page: Page, snapshot: &Snapshot) {
     view.rows.clear();
     for row in (0..count).map(Row::Item) {
         let record = row.record(page, snapshot).unwrap();
+        if !history_all_processes
+            && matches!(record, Record::History(entry, Mode::System) if !entry.visible_without_desktop_processes())
+        {
+            continue;
+        }
         if matches(record)
             || matches!(record, Record::User(user) if snapshot.processes.iter().any(
                 |process| process.session == Some(user.id) && matches(Record::Process(process, true))
@@ -346,6 +393,7 @@ pub(super) fn notify(app: &App, code: u32, data: LPARAM) -> LRESULT {
             let key = unsafe { &*(data as *const NMLVKEYDOWN) }.wVKey;
             let page = app.state.borrow().page;
             match (page, key) {
+                (Page::History, VK_RETURN) => menu::switch_history(app),
                 (Page::Users, VK_RETURN) => expand(app, None),
                 (Page::Users, VK_LEFT) => expand(app, Some(false)),
                 (Page::Users, VK_RIGHT) => expand(app, Some(true)),
@@ -355,6 +403,9 @@ pub(super) fn notify(app: &App, code: u32, data: LPARAM) -> LRESULT {
         }
         NM_DBLCLK => {
             let item = unsafe { &*(data as *const NMITEMACTIVATE) };
+            if item.iItem >= 0 && app.state.borrow().page == Page::History {
+                menu::switch_history(app);
+            }
             if item.iItem >= 0
                 && (item.iSubItem != 0 || item.ptAction.x >= scale(52, app.dpi()))
                 && app.state.borrow().page == Page::Users
@@ -419,10 +470,10 @@ pub(super) fn notify(app: &App, code: u32, data: LPARAM) -> LRESULT {
                                     super::icons::status::draw(app, process, item, column);
                                 }
                             }
-                            Record::History(row) => {
+                            Record::History(row, _) => {
                                 icons.draw_resource(app, Source::Identity(row.key.clone()), item)
                             }
-                            Record::Startup(row) => {
+                            Record::Startup(row, _) => {
                                 let fallback = row.path.as_ref().map(|path| {
                                     std::sync::Arc::from(path.to_string_lossy().as_ref())
                                 });
@@ -490,7 +541,7 @@ fn display(app: &App, item: &mut LVITEMW) {
     };
     match (record, field) {
         (Record::User(user), Field::Name) => {
-            let _ = write!(buffer, "{} ({})", user.account, user.count);
+            let _ = write!(buffer, "{} ({})", user.name, user.count);
         }
         (Record::Process(process, true), Field::Name) => {
             let _ = write!(buffer, "     {}", process.name);
@@ -519,35 +570,31 @@ fn expand(app: &App, expanded: Option<bool>) {
 }
 
 pub(super) fn toggle_column(app: &App, command: u16) -> bool {
-    if !(COLUMN_START..=COLUMN_END).contains(&command) || app.state.borrow().page != Page::Details {
+    if !(COLUMN_START..COLUMN_START + 64).contains(&command) {
+        return false;
+    }
+    let page = app.state.borrow().page;
+    let index = (command - COLUMN_START) as usize;
+    if !column_options(page).any(|(i, _, _)| i == index) {
         return false;
     }
     let selected = selection(app);
     let mut state = app.state.borrow_mut();
     let view = &mut state.tables;
-    let index = (command - COLUMN_START) as usize;
-    view.extra[index] = !view.extra[index];
-    if !view.extra[index] && view.sort[Page::Details as usize].field == EXTRA_DETAILS[index] {
-        view.sort[Page::Details as usize] = Sort::default();
-    }
-    view.columns.clear();
-    view.columns.extend_from_slice(columns(Page::Details));
-    view.columns.extend(
-        EXTRA_DETAILS
-            .iter()
-            .zip(view.extra)
-            .filter_map(|(&column, enabled)| enabled.then_some(column)),
-    );
-    let mask = view
-        .extra
-        .iter()
-        .enumerate()
-        .fold(0u64, |mask, (index, &enabled)| {
-            mask | (u64::from(enabled) << index)
-        });
+    view.masks[page as usize] ^= 1 << index;
+    let mask = view.masks[page as usize];
+    view.configure(page);
     drop(state);
-    if let Err(error) = crate::panels::preferences::save_detail_columns(mask) {
-        crate::win::message(app.window.get(), &format!("无法保存列设置：{error}"), true);
+    if let Err(error) = crate::panels::preferences::save_columns(page, mask) {
+        crate::win::message(
+            app.window.get(),
+            &crate::local_format!(
+                "无法保存列设置：{error}",
+                "無法保存列設定：{error}",
+                "Could not save column settings: {error}"
+            ),
+            true,
+        );
     }
     setup_columns(app);
     refresh(app, selected.as_ref(), false);
@@ -555,19 +602,17 @@ pub(super) fn toggle_column(app: &App, command: u16) -> bool {
 }
 
 pub(super) fn choose_columns(app: &App, x: i32, y: i32) {
-    let extra = app.state.borrow().tables.extra;
-    let entries: Vec<_> = EXTRA_DETAILS
-        .iter()
-        .zip(extra)
-        .enumerate()
-        .map(|(index, (field, enabled))| {
+    let state = app.state.borrow();
+    let entries: Vec<_> = column_options(state.page)
+        .map(|(index, field, _)| {
             (
                 COLUMN_START + index as u16,
                 field.title(),
-                super::checked(enabled),
+                super::checked(state.tables.columns.contains(&field)),
             )
         })
         .collect();
+    drop(state);
     app.menu(&entries, x, y, TPM_LEFTALIGN);
 }
 
@@ -577,78 +622,123 @@ pub(super) fn status(app: &App) -> String {
     if let PanelData::Unavailable(page, code) = panel
         && *page == state.page
     {
-        return format!("无法读取{}（Windows 错误 {code}）", page.title());
+        return crate::local_format!(
+            "无法读取{}（Windows 错误 {code}）",
+            "無法讀取{}（Windows 錯誤 {code}）",
+            "Could not read {} (Windows error {code})",
+            page.title()
+        );
     }
     if state.page != Page::Details && !panel.matches(state.page) {
-        return format!("正在读取{}…", state.page.title());
+        return crate::local_format!(
+            "正在读取{}…",
+            "正在讀取{}…",
+            "Reading {}…",
+            state.page.title()
+        );
     }
     match (state.page, panel) {
         (Page::History, PanelData::History(history)) => {
             let scope = if state.preferences.all_history {
                 if history.mode == Mode::System {
-                    "所有用户"
+                    crate::i18n::text("所有用户")
                 } else {
-                    "所有可读取进程"
+                    crate::i18n::text("所有可读取进程")
                 }
             } else if history.mode != Mode::System {
-                "当前用户会话"
+                crate::i18n::text("当前用户会话")
             } else {
-                "当前用户"
+                crate::i18n::text("当前用户")
             };
             let mode = match history.mode {
-                Mode::Saved => "本地采集",
-                Mode::Temporary => "仅本次运行",
-                Mode::ReadOnly => "另一实例正在记录",
-                Mode::System => "Windows 系统历史 · 最近 30 天 · CPU 时间为周期换算估值",
+                Mode::Saved => crate::i18n::text("本地采集"),
+                Mode::Temporary => crate::i18n::text("仅本次运行"),
+                Mode::ReadOnly => crate::i18n::text("另一实例正在记录"),
+                Mode::System => crate::i18n::text("Windows 系统历史"),
             };
-            let mut text = format!(
-                "自 {}   ·   {scope}   ·   {mode}",
-                local_date(history.since)
-            );
+            let mut text = if history.since == 0 && history.error.is_some() {
+                format!("{scope}   ·   {mode}")
+            } else {
+                crate::local_format!(
+                    "自 {}   ·   {scope}   ·   {mode}",
+                    "自 {}   ·   {scope}   ·   {mode}",
+                    "Since {}   ·   {scope}   ·   {mode}",
+                    local_date(history.since)
+                )
+            };
             if let Some(error) = history.error {
-                let _ = write!(
+                let _ = crate::local_write!(
                     text,
                     "   ·   历史读取失败（{error}）{}",
+                    "   ·   歷史讀取失敗（{error}）{}",
+                    "   ·   Could not read history ({error}){}",
                     if error == 5 {
-                        "，请以管理员身份运行或选择当前用户"
+                        crate::i18n::text("，请以管理员身份运行或选择当前用户")
                     } else {
                         ""
                     }
                 );
             } else if history.full {
-                text.push_str("   ·   已达记录上限");
+                text.push_str(crate::i18n::text("   ·   已达记录上限"));
             }
             text
         }
         (Page::Startup, PanelData::Startup(entries)) => {
-            let mut text = format!("{} 个启动项", entries.len());
+            let mut text = crate::local_format!(
+                "{} 个启动项",
+                "{} 個啟動項",
+                "{} startup apps",
+                entries.len()
+            );
             if let Some(message) = app.diagnostic_failure.borrow().as_ref() {
                 let _ = write!(text, " · {message}");
             } else if let Some(code) = entries.iter().find_map(|e| e.impact_error) {
-                let _ = write!(
+                let _ = crate::local_write!(
                     text,
                     " · 启动诊断不可读取（{code}）{}",
-                    if code == 5 {
-                        "，可从更多选项授权读取启动诊断"
+                    " · 啟動診斷不可讀取（{code}）{}",
+                    " · Startup diagnostics unavailable ({code}){}",
+                    if code == 5 && !app.elevated {
+                        crate::i18n::text("，可从更多选项授权读取启动诊断")
                     } else {
                         ""
                     }
                 );
+            } else if entries.iter().all(|e| e.impact.is_none()) {
+                text.push_str(crate::i18n::text(
+                    " · 最近一次 Windows 启动诊断没有可显示的逐项测量",
+                ));
             } else {
-                text.push_str(" · 启动影响来自最近一次 Windows 启动诊断");
+                text.push_str(crate::i18n::text(
+                    " · 启动影响来自最近一次 Windows 启动诊断",
+                ));
             }
             if let Some(ms) = state.snapshot.firmware_post_ms {
-                let _ = write!(
+                let _ = crate::local_write!(
                     text,
                     "   ·   上次 BIOS 所用时间 {:.1} 秒",
+                    "   ·   上次 BIOS 所用時間 {:.1} 秒",
+                    "   ·   Last BIOS time: {:.1} seconds",
                     f64::from(ms) / 1000.0
                 );
             }
             text
         }
-        (Page::Users, PanelData::Users(users)) => format!("{} 个用户会话", users.len()),
-        (Page::Details, _) => format!("{} 个进程", state.snapshot.processes.len()),
-        (Page::Services, PanelData::Services(services)) => format!("{} 个服务", services.len()),
+        (Page::Users, PanelData::Users(users)) => crate::local_format!(
+            "{} 个用户会话",
+            "{} 個使用者會話",
+            "{} user sessions",
+            users.len()
+        ),
+        (Page::Details, _) => crate::local_format!(
+            "{} 个进程",
+            "{} 個處理程序",
+            "{} processes",
+            state.snapshot.processes.len()
+        ),
+        (Page::Services, PanelData::Services(services)) => {
+            crate::local_format!("{} 个服务", "{} 個服務", "{} services", services.len())
+        }
         _ => String::new(),
     }
 }
@@ -657,6 +747,10 @@ fn local_date(seconds: u64) -> String {
     let ticks = seconds
         .saturating_add(11_644_473_600)
         .saturating_mul(10_000_000);
+    local_filetime(ticks).unwrap_or_else(|| crate::i18n::text("首次采集").into())
+}
+
+fn local_filetime(ticks: u64) -> Option<String> {
     let utc = FILETIME {
         dwLowDateTime: ticks as u32,
         dwHighDateTime: (ticks >> 32) as u32,
@@ -666,12 +760,12 @@ fn local_date(seconds: u64) -> String {
     if unsafe { FileTimeToLocalFileTime(&utc, &mut local) } != 0
         && unsafe { FileTimeToSystemTime(&local, &mut date) } != 0
     {
-        format!(
+        Some(format!(
             "{:04}-{:02}-{:02} {:02}:{:02}",
             date.wYear, date.wMonth, date.wDay, date.wHour, date.wMinute
-        )
+        ))
     } else {
-        "首次采集".into()
+        None
     }
 }
 
@@ -684,8 +778,33 @@ unsafe extern "system" fn table_proc(
     header: usize,
 ) -> LRESULT {
     unsafe {
+        if message == WM_CONTEXTMENU
+            && wparam == header
+            && let Some(app) = app(GetParent(window))
+        {
+            let (x, y) = super::coordinates(lparam);
+            let mut bounds = RECT::default();
+            GetWindowRect(header as HWND, &mut bounds);
+            let (x, y) = if (x, y) == (-1, -1) {
+                (bounds.left + 8, bounds.bottom)
+            } else {
+                (x, y)
+            };
+            choose_columns(app, x, y);
+            return 0;
+        }
         if message == WM_NOTIFY && lparam != 0 {
             let notice = &*(lparam as *const NMHDR);
+            if notice.hwndFrom as usize == header
+                && notice.code == NM_RCLICK
+                && let Some(app) = app(GetParent(window))
+            {
+                let mut point = POINT::default();
+                if GetCursorPos(&mut point) != 0 {
+                    choose_columns(app, point.x, point.y);
+                }
+                return 1;
+            }
             if notice.hwndFrom as usize == header
                 && notice.code == NM_CUSTOMDRAW
                 && let Some(app) = app(GetParent(window))

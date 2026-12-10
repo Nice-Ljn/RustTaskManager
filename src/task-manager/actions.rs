@@ -8,7 +8,6 @@ use std::ptr::null;
 use std::slice;
 
 use windows_sys::Win32::Foundation::{FILETIME, HINSTANCE, HWND, LPARAM, WPARAM};
-use windows_sys::Win32::System::Diagnostics::Debug::{MiniDumpWithFullMemory, MiniDumpWriteDump};
 use windows_sys::Win32::System::Threading::*;
 use windows_sys::Win32::UI::Controls::Dialogs::*;
 use windows_sys::Win32::UI::Controls::{BST_CHECKED, IsDlgButtonChecked};
@@ -21,22 +20,27 @@ use crate::model::{Process, ProcessId};
 use crate::win::{self, owned, wide};
 
 mod affinity;
+pub mod debugger;
+mod dump;
+pub use dump::{KernelDump, write_dump};
 pub mod diagnostics;
 pub mod elevation;
 mod explorer;
-mod inspection;
+mod history_app;
+pub use history_app::{HistoryLaunch, activate_app, open_history_app};
+pub mod inspection;
 pub mod privileged;
 pub mod replacement;
 pub mod session_dialog;
+pub mod verification;
 pub use affinity::affinity_dialog;
 pub use explorer::{desktop_shell_pid, restart_explorer};
-pub use inspection::analyze_wait_chain;
 
 #[cfg(test)]
 #[path = "../../tests/task-manager/actions.rs"]
 mod tests;
 
-fn live_process(id: ProcessId, access: u32) -> io::Result<OwnedHandle> {
+pub(crate) fn live_process(id: ProcessId, access: u32) -> io::Result<OwnedHandle> {
     let handle =
         owned(unsafe { OpenProcess(access | PROCESS_QUERY_LIMITED_INFORMATION, 0, id.pid) })?;
     let mut start = FILETIME::default();
@@ -58,7 +62,7 @@ fn live_process(id: ProcessId, access: u32) -> io::Result<OwnedHandle> {
     if id.started == 0 || win::ticks(start) != id.started {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
-            "原进程已退出或无法验证其身份",
+            crate::i18n::text("原进程已退出或无法验证其身份"),
         ));
     }
     Ok(handle)
@@ -72,7 +76,7 @@ fn check_critical(handle: &OwnedHandle) -> io::Result<()> {
     if critical != 0 {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            "此操作可能导致 Windows 停止运行",
+            crate::i18n::text("此操作可能导致 Windows 停止运行"),
         ));
     }
     Ok(())
@@ -133,7 +137,7 @@ pub const PRIORITIES: [(u32, &str); 6] = [
 pub fn priority_name(priority: u32) -> Option<&'static str> {
     PRIORITIES
         .iter()
-        .find_map(|&(code, name)| (priority == code).then_some(name))
+        .find_map(|&(code, name)| (priority == code).then(|| crate::i18n::text(name)))
 }
 
 pub fn change_priority(id: ProcessId, priority: u32) -> io::Result<()> {
@@ -163,7 +167,7 @@ pub fn set_virtualization(id: ProcessId, enabled: bool) -> io::Result<()> {
     if architecture != windows_sys::Win32::System::SystemInformation::IMAGE_FILE_MACHINE_I386 {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
-            "此体系结构不支持 UAC 虚拟化",
+            crate::i18n::text("此体系结构不支持 UAC 虚拟化"),
         ));
     }
     let mut token = std::ptr::null_mut();
@@ -195,7 +199,7 @@ pub fn set_virtualization(id: ProcessId, enabled: bool) -> io::Result<()> {
     if returned != 4 || allowed == 0 {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
-            "Windows 不允许此进程使用 UAC 虚拟化",
+            crate::i18n::text("Windows 不允许此进程使用 UAC 虚拟化"),
         ));
     }
     let value = u32::from(enabled);
@@ -270,18 +274,63 @@ pub fn toggle_efficiency(id: ProcessId, former_priority: Option<u32>) -> io::Res
     Ok(enabling.then_some(previous))
 }
 
+#[derive(Clone, Copy)]
+pub enum WindowAction {
+    Switch,
+    Front,
+    Minimize,
+    Maximize,
+}
+
 pub fn switch_to(id: ProcessId, window: HWND) -> io::Result<()> {
+    window_action(id, window, WindowAction::Switch)
+}
+
+pub fn window_action(id: ProcessId, window: HWND, action: WindowAction) -> io::Result<()> {
     let _handle = live_process(id, 0)?;
     let mut pid = 0;
     unsafe { GetWindowThreadProcessId(window, &mut pid) };
     if pid != id.pid {
-        return Err(io::Error::new(io::ErrorKind::NotFound, "窗口已关闭"));
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            crate::i18n::text("窗口已关闭"),
+        ));
     }
     unsafe {
-        if IsIconic(window) != 0 {
-            ShowWindowAsync(window, SW_RESTORE);
+        match action {
+            WindowAction::Switch => {
+                if IsIconic(window) != 0 {
+                    ShowWindowAsync(window, SW_RESTORE);
+                }
+                if SetForegroundWindow(window) == 0 && GetForegroundWindow() != window {
+                    return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+                }
+            }
+            WindowAction::Front => {
+                if SetWindowPos(
+                    window,
+                    HWND_TOP,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_ASYNCWINDOWPOS,
+                ) == 0
+                {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+            WindowAction::Minimize | WindowAction::Maximize => {
+                let show = if matches!(action, WindowAction::Minimize) {
+                    SW_MINIMIZE
+                } else {
+                    SW_MAXIMIZE
+                };
+                if ShowWindowAsync(window, show) == 0 {
+                    return Err(io::Error::last_os_error());
+                }
+            }
         }
-        SetForegroundWindow(window);
     }
     Ok(())
 }
@@ -332,20 +381,48 @@ pub fn file_properties(window: HWND, path: &OsStr) -> io::Result<()> {
     }
 }
 
+pub fn manage_users(window: HWND) -> io::Result<()> {
+    let system = win::known_folder(&windows_sys::Win32::UI::Shell::FOLDERID_System)
+        .ok_or_else(|| io::Error::other(crate::i18n::text("无法找到 Windows 系统目录")))?;
+    shell(
+        window,
+        "open",
+        system.join("control.exe").as_os_str(),
+        Some(OsStr::new("/name Microsoft.UserAccounts")),
+    )
+}
+
+pub fn feedback(window: HWND) -> io::Result<()> {
+    shell(
+        window,
+        "open",
+        OsStr::new("feedback-hub:?contextId=122"),
+        None,
+    )
+}
+
 pub fn startup_settings(window: HWND) -> io::Result<()> {
     shell(window, "open", OsStr::new("ms-settings:startupapps"), None)
 }
 
 pub fn services_console(window: HWND) -> io::Result<()> {
-    let root = std::env::var_os("SystemRoot")
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "无法找到 Windows 系统目录"))?;
+    let root = std::env::var_os("SystemRoot").ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            crate::i18n::text("无法找到 Windows 系统目录"),
+        )
+    })?;
     let file = Path::new(&root).join("System32").join("services.msc");
     shell(window, "open", file.as_os_str(), None)
 }
 
 pub fn resource_monitor(window: HWND) -> io::Result<()> {
-    let root = std::env::var_os("SystemRoot")
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "无法找到 Windows 系统目录"))?;
+    let root = std::env::var_os("SystemRoot").ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            crate::i18n::text("无法找到 Windows 系统目录"),
+        )
+    })?;
     shell(
         window,
         "open",
@@ -387,8 +464,10 @@ fn shell(window: HWND, verb: &str, file: &OsStr, args: Option<&OsStr>) -> io::Re
         )
     };
     if result as isize <= 32 {
-        return Err(io::Error::other(format!(
+        return Err(io::Error::other(crate::local_format!(
             "Windows 无法执行该操作（ShellExecuteW 返回 {}）",
+            "Windows 無法執行該操作（ShellExecuteW 返回 {}）",
+            "Windows could not complete the operation (ShellExecuteW returned {})",
             result as isize
         )));
     }
@@ -399,11 +478,11 @@ const RUN_COMMAND: i32 = 101;
 const RUN_ADMIN: i32 = 102;
 const RUN_BROWSE: i32 = 103;
 
-fn push_dword(template: &mut Vec<u16>, value: u32) {
+pub(crate) fn push_dword(template: &mut Vec<u16>, value: u32) {
     template.extend([value as u16, (value >> 16) as u16]);
 }
 
-fn push_text(template: &mut Vec<u16>, value: &str) {
+pub(crate) fn push_text(template: &mut Vec<u16>, value: &str) {
     template.extend(value.encode_utf16().chain([0]));
 }
 
@@ -418,7 +497,7 @@ fn run_template() -> Vec<u32> {
     );
     push_dword(&mut template, 0);
     template.extend([6, 0, 0, 275, 83, 0, 0]);
-    push_text(&mut template, "运行新任务");
+    push_text(&mut template, crate::i18n::text("运行新任务"));
     template.push(9);
     push_text(&mut template, "Segoe UI");
     let common = WS_CHILD | WS_VISIBLE;
@@ -429,7 +508,7 @@ fn run_template() -> Vec<u32> {
             [8, 10, 250, 12],
             0xffff,
             STATIC,
-            "输入程序或文档的名称，Windows 将打开它。",
+            crate::i18n::text("输入程序或文档的名称，Windows 将打开它。"),
         ),
         (
             tab | WS_BORDER | ES_AUTOHSCROLL as u32,
@@ -443,17 +522,29 @@ fn run_template() -> Vec<u32> {
             [8, 44, 250, 12],
             RUN_ADMIN as u16,
             BUTTON,
-            "以管理员权限创建此任务",
+            crate::i18n::text("以管理员权限创建此任务"),
         ),
         (
             tab | BS_DEFPUSHBUTTON as u32,
             [98, 62, 50, 14],
             IDOK as u16,
             BUTTON,
-            "确定",
+            crate::i18n::text("确定"),
         ),
-        (tab, [155, 62, 50, 14], IDCANCEL as u16, BUTTON, "取消"),
-        (tab, [212, 62, 50, 14], RUN_BROWSE as u16, BUTTON, "浏览…"),
+        (
+            tab,
+            [155, 62, 50, 14],
+            IDCANCEL as u16,
+            BUTTON,
+            crate::i18n::text("取消"),
+        ),
+        (
+            tab,
+            [212, 62, 50, 14],
+            RUN_BROWSE as u16,
+            BUTTON,
+            crate::i18n::text("浏览…"),
+        ),
     ] {
         if template.len() % 2 != 0 {
             template.push(0);
@@ -524,7 +615,7 @@ fn launch_command(window: HWND, input: &str, admin: bool) -> io::Result<()> {
     if input.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "请输入程序或文档的名称",
+            crate::i18n::text("请输入程序或文档的名称"),
         ));
     }
     let verb = if admin { "runas" } else { "open" };
@@ -595,9 +686,9 @@ fn choose_path(owner: HWND, save_name: Option<&str>) -> Option<PathBuf> {
     let filter = if let Some(name) = save_name {
         let name = wide(name);
         path[..name.len()].copy_from_slice(&name);
-        wide("内存转储 (*.dmp)\0*.dmp\0\0")
+        wide(crate::i18n::text("内存转储 (*.dmp)\0*.dmp\0\0"))
     } else {
-        wide("所有文件 (*.*)\0*.*\0\0")
+        wide(crate::i18n::text("所有文件 (*.*)\0*.*\0\0"))
     };
     let extension = wide("dmp");
     let mut dialog = OPENFILENAMEW {
@@ -628,47 +719,10 @@ fn choose_path(owner: HWND, save_name: Option<&str>) -> Option<PathBuf> {
     })
 }
 
-pub fn dump_path(owner: HWND, id: ProcessId) -> Option<PathBuf> {
-    choose_path(owner, Some(&format!("process-{}.dmp", id.pid)))
+pub fn kernel_dump_path(owner: HWND, mode: KernelDump) -> Option<PathBuf> {
+    choose_path(owner, Some(mode.filename()))
 }
 
-pub fn write_dump(id: ProcessId, path: &Path) -> io::Result<()> {
-    let handle = match live_process(id, PROCESS_QUERY_INFORMATION | PROCESS_VM_READ) {
-        Ok(handle) => handle,
-        Err(error) if error.raw_os_error() == Some(5) && !elevation::is_elevated()? => {
-            return privileged::Action::Dump(id, path.to_string_lossy().into_owned())
-                .run(std::ptr::null_mut())
-                .map(|_| ());
-        }
-        Err(error) => return Err(error),
-    };
-    let mut temporary = path.as_os_str().to_os_string();
-    temporary.push(format!(".{}.partial", std::process::id()));
-    let temporary = PathBuf::from(temporary);
-    let file = std::fs::File::options()
-        .write(true)
-        .create_new(true)
-        .open(&temporary)?;
-    let success = unsafe {
-        MiniDumpWriteDump(
-            handle.as_raw_handle(),
-            id.pid,
-            file.as_raw_handle(),
-            MiniDumpWithFullMemory,
-            null(),
-            null(),
-            null(),
-        )
-    };
-    let error = (success == 0).then(io::Error::last_os_error);
-    drop(file);
-    let result = if let Some(error) = error {
-        Err(error)
-    } else {
-        std::fs::rename(&temporary, path)
-    };
-    if result.is_err() {
-        let _ = std::fs::remove_file(&temporary);
-    }
-    result
+pub fn dump_path(owner: HWND, id: ProcessId) -> Option<PathBuf> {
+    choose_path(owner, Some(&format!("process-{}.dmp", id.pid)))
 }

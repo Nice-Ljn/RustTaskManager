@@ -1,4 +1,34 @@
 use super::*;
+
+#[test]
+fn startup_policy_uses_the_owning_application_and_extension() {
+    let xml = r#"<Package><Application EntryPoint="Company.App"><Extensions>
+    <Extension Category="other"><StartupTask TaskId="old"/></Extension>
+    <Extension Category="windows.startupTask"><StartupTask TaskId="app"/></Extension>
+    <Extension Category="windows.startupTask" EntryPoint="Windows.FullTrustApplication"><StartupTask TaskId="helper"/></Extension>
+    </Extensions></Application></Package>"#;
+    assert_eq!(manifest_kind(xml, "helper"), Some(TaskKind::FullTrust));
+    assert_eq!(manifest_kind(xml, "app"), Some(TaskKind::Uwp));
+    assert_eq!(manifest_kind(xml, "old"), None);
+    assert_eq!(manifest_kind(&xml.replace("helper", "app"), "app"), None);
+}
+
+#[test]
+fn package_publisher_comes_from_package_properties() {
+    assert_eq!(
+        manifest_publisher(
+            "<Package><Properties><PublisherDisplayName>A &amp; B</PublisherDisplayName></Properties></Package>"
+        ),
+        Some("A & B".into())
+    );
+    assert_eq!(
+        manifest_publisher(
+            "<Package><Applications><Properties><PublisherDisplayName>wrong scope</PublisherDisplayName></Properties></Applications></Package>"
+        ),
+        None
+    );
+    assert_eq!(manifest_publisher("<!DOCTYPE Package><Package/>"), None);
+}
 #[test]
 fn package_artwork_uses_the_application_containing_the_startup_task() {
     let xml = r#"<Package><Applications><Application Id="First"><Extensions><Extension Category="windows.startupTask"><StartupTask TaskId="A"/></Extension></Extensions></Application><Application Id="Second"><Extensions><Extension Category="windows.startupTask"><StartupTask TaskId="B"/></Extension></Extensions></Application></Applications></Package>"#;

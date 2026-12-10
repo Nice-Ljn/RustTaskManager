@@ -48,14 +48,11 @@ struct Masks {
 }
 
 pub fn affinity_dialog(instance: HINSTANCE, owner: HWND, id: ProcessId) -> io::Result<bool> {
-    let process = live_process(id, PROCESS_SET_INFORMATION)?;
-    check_critical(&process)?;
-    let process = process.as_raw_handle();
-    let affinity = read_affinity(process)?;
+    let affinity = query_affinity(id)?;
     let groups = processor_groups()?;
     let system = *groups
         .get(usize::from(affinity.Group))
-        .ok_or_else(|| io::Error::other("进程所在的处理器组已不可用"))?;
+        .ok_or_else(|| io::Error::other(crate::i18n::text("进程所在的处理器组已不可用")))?;
     let mut selections = groups.clone();
     selections[usize::from(affinity.Group)] = affinity.Mask & system;
     let mut masks = Masks {
@@ -78,14 +75,16 @@ pub fn affinity_dialog(instance: HINSTANCE, owner: HWND, id: ProcessId) -> io::R
     match changed {
         -1 => Err(io::Error::last_os_error()),
         0 => Ok(false),
-        _ => match apply_affinity(process, masks.group, masks.current) {
-            Ok(()) => Ok(true),
-            Err(error) if error.raw_os_error() == Some(5) && !super::elevation::is_elevated()? => {
-                crate::actions::privileged::Action::Affinity(id, masks.group, masks.current)
-                    .run(owner)
-            }
-            Err(error) => Err(error),
-        },
+        _ if (masks.group, masks.current) == (affinity.Group, affinity.Mask) => Ok(false),
+        _ => super::privileged::Action::Affinity(id, masks.group, masks.current).run(owner),
+    }
+}
+
+pub(super) fn query_affinity(id: ProcessId) -> io::Result<GROUP_AFFINITY> {
+    let read = |access| read_affinity(live_process(id, access)?.as_raw_handle());
+    match read(0) {
+        Err(e) if e.raw_os_error() == Some(5) => read(PROCESS_QUERY_INFORMATION),
+        result => result,
     }
 }
 
@@ -103,7 +102,9 @@ fn read_affinity(process: HANDLE) -> io::Result<GROUP_AFFINITY> {
     };
     nt_result(status)?;
     if returned as usize != size_of::<GROUP_AFFINITY>() || affinity.Mask == 0 {
-        return Err(io::Error::other("Windows 未返回有效的进程关联性"));
+        return Err(io::Error::other(crate::i18n::text(
+            "Windows 未返回有效的进程关联性",
+        )));
     }
     Ok(affinity)
 }
@@ -117,7 +118,7 @@ fn apply_affinity(process: HANDLE, group: u16, mask: usize) -> io::Result<()> {
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "所选处理器已不可用，请重新打开关联性设置",
+            crate::i18n::text("所选处理器已不可用，请重新打开关联性设置"),
         ));
     }
     let affinity = GROUP_AFFINITY {
@@ -138,6 +139,7 @@ fn apply_affinity(process: HANDLE, group: u16, mask: usize) -> io::Result<()> {
 
 pub(crate) fn apply_affinity_action(id: ProcessId, group: u16, mask: usize) -> io::Result<()> {
     let process = live_process(id, PROCESS_SET_INFORMATION)?;
+    check_critical(&process)?;
     apply_affinity(process.as_raw_handle(), group, mask)
 }
 
@@ -167,7 +169,7 @@ fn processor_groups() -> io::Result<Vec<usize>> {
     let offset = offset_of!(SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX, Anonymous)
         + offset_of!(GROUP_RELATIONSHIP, GroupInfo);
     if bytes as usize > std::mem::size_of_val(buffer.as_slice()) || (bytes as usize) < offset {
-        return Err(io::Error::other("无效的处理器组信息"));
+        return Err(io::Error::other(crate::i18n::text("无效的处理器组信息")));
     }
     let pointer = buffer.as_ptr().cast::<u8>();
     let count = unsafe {
@@ -177,7 +179,7 @@ fn processor_groups() -> io::Result<Vec<usize>> {
             .read_unaligned()
     } as usize;
     if count == 0 || offset + count * size_of::<PROCESSOR_GROUP_INFO>() > bytes as usize {
-        return Err(io::Error::other("无效的处理器组数量"));
+        return Err(io::Error::other(crate::i18n::text("无效的处理器组数量")));
     }
     let groups = unsafe {
         std::slice::from_raw_parts(pointer.add(offset).cast::<PROCESSOR_GROUP_INFO>(), count)
@@ -198,7 +200,7 @@ fn affinity_template(mask: usize) -> Vec<u32> {
     );
     push_dword(&mut words, 0);
     words.extend([count + 5, 0, 0, 218, buttons_y + 22, 0, 0]);
-    push_text(&mut words, "设置处理器关联性");
+    push_text(&mut words, crate::i18n::text("设置处理器关联性"));
     words.push(9);
     push_text(&mut words, "Segoe UI");
     let child = WS_CHILD | WS_VISIBLE;
@@ -218,7 +220,7 @@ fn affinity_template(mask: usize) -> Vec<u32> {
         [8, 8, 200, 12],
         0xffff,
         0x82,
-        "选择允许此进程使用的逻辑处理器。",
+        crate::i18n::text("选择允许此进程使用的逻辑处理器。"),
     );
     item(
         child | WS_TABSTOP | CBS_DROPDOWNLIST as u32 | WS_VSCROLL,
@@ -232,7 +234,7 @@ fn affinity_template(mask: usize) -> Vec<u32> {
         [8, 42, 200, 12],
         ALL_CPUS as u16,
         0x80,
-        "所有处理器",
+        crate::i18n::text("所有处理器"),
     );
     for (index, bit) in mask_bits(mask).enumerate() {
         let index = index as u16;
@@ -249,14 +251,14 @@ fn affinity_template(mask: usize) -> Vec<u32> {
         [104, buttons_y, 50, 14],
         IDOK as u16,
         0x80,
-        "确定",
+        crate::i18n::text("确定"),
     );
     item(
         child | WS_TABSTOP,
         [160, buttons_y, 50, 14],
         IDCANCEL as u16,
         0x80,
-        "取消",
+        crate::i18n::text("取消"),
     );
     words
         .chunks(2)
@@ -284,7 +286,12 @@ unsafe extern "system" fn affinity_proc(
                     combo,
                     CB_ADDSTRING,
                     0,
-                    wide(&format!("处理器组 {group}")).as_ptr() as LPARAM,
+                    wide(&crate::local_format!(
+                        "处理器组 {group}",
+                        "處理器組 {group}",
+                        "Processor group {group}"
+                    ))
+                    .as_ptr() as LPARAM,
                 )
             };
         }
@@ -321,7 +328,11 @@ unsafe extern "system" fn affinity_proc(
             let masks = unsafe { &mut *(GetWindowLongPtrW(window, GWLP_USERDATA) as *mut Masks) };
             let selected = selected_mask(window, masks.system);
             if selected == 0 {
-                win::message(window, "请选择至少一个逻辑处理器。", true);
+                win::message(
+                    window,
+                    crate::i18n::text("请选择至少一个逻辑处理器。"),
+                    true,
+                );
             } else {
                 masks.current = selected;
                 unsafe { EndDialog(window, 1) };

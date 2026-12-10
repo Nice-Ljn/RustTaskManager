@@ -1,107 +1,328 @@
 use super::*;
-#[test]
-fn indistinguishable_registrations_do_not_each_receive_the_same_measurement() {
-    use crate::panels::startup::Source;
-    let xml = format!(
-        "<StartupInfo>{}</StartupInfo>",
-        process(10, 0, "t", "", "app.exe --boot", 42)
-    );
-    let diagnostics = Diagnostics::from_xml(&xml).unwrap();
-    let make = |source, key: &str, command: &str| Entry {
+
+fn entry(source: Source, cmd: &str) -> Entry {
+    Entry {
         source,
-        key: key.into(),
-        name: key.into(),
+        key: cmd.into(),
+        name: cmd.into(),
         publisher: None,
-        command: command.into(),
+        command: cmd.into(),
         path: None,
         status: Status::Enabled,
+        disabled_at: None,
+        package_state: None,
+        package_runtime: None,
         impact: None,
         impact_error: Some(5),
-    };
-    let mut entries = [
-        make(Source::UserRun, "one", "app.exe --boot"),
-        make(Source::MachineRun, "two", r#""APP.EXE" --boot"#),
-    ];
-    diagnostics.apply(&mut entries);
-    assert!(
-        entries
-            .iter()
-            .all(|e| e.impact.is_none() && e.impact_error.is_none())
-    );
-    entries[1].command = "app.exe --other".into();
-    diagnostics.apply(&mut entries);
-    assert_eq!(entries[0].impact.unwrap().cpu_us, 42);
-    assert_eq!(entries[1].impact, None);
+    }
+}
+
+fn process(
+    pid: u32,
+    parent: u32,
+    start: u32,
+    parent_start: u32,
+    command: &str,
+    cpu: u64,
+) -> String {
+    format!(
+        r#"<Process PID="{pid}"><StartTime>2026/12/02:23:17:16.{start:07}</StartTime><ParentPID>{parent}</ParentPID><ParentStartTime>2026/12/02:23:17:16.{parent_start:07}</ParentStartTime><CommandLine><![CDATA[{command}]]></CommandLine><CpuUsage Units="us">{cpu}</CpuUsage><DiskUsage Units="bytes">100</DiskUsage></Process>"#
+    )
+}
+
+fn diagnostic(records: &[String]) -> Diagnostics {
+    Diagnostics::from_xml(&format!("<StartupData>{}</StartupData>", records.concat())).unwrap()
 }
 
 #[test]
 fn impact_threshold_boundaries() {
     for (cpu_us, disk_bytes, title) in [
         (0, 0, "低"),
-        (299999, 307199, "低"),
-        (300000, 0, "中"),
-        (0, 307200, "中"),
-        (1000000, 3145728, "中"),
-        (1000001, 0, "高"),
-        (0, 3145729, "高"),
+        (299_999, 306_184, "低"),
+        (300_000, 0, "中"),
+        (0, 306_185, "中"),
+        (1_000_000, 3_145_728, "中"),
+        (1_000_001, 0, "高"),
+        (0, 3_145_729, "高"),
     ] {
         assert_eq!(Usage { cpu_us, disk_bytes }.title(), title);
     }
 }
-fn process(
-    pid: u32,
-    parent: u32,
-    start: &str,
-    parent_start: &str,
-    command: &str,
-    cpu: u64,
-) -> String {
-    format!(
-        r#"<Process PID="{pid}"><StartTime>{start}</StartTime><ParentPID>{parent}</ParentPID><ParentStartTime>{parent_start}</ParentStartTime><CommandLine><![CDATA[{command}]]></CommandLine><CpuUsage Units="us">{cpu}</CpuUsage><DiskUsage Units="bytes">100</DiskUsage></Process>"#
-    )
-}
+
 #[test]
-fn impact_aggregates_children_without_reused_pids_or_double_counting() {
-    let xml = format!(
-        "<StartupInfo>{}{}{}{}</StartupInfo>",
-        process(1, 0, "boot-1", "", "app.exe --boot", 200000),
-        process(2, 1, "boot-2", "boot-1", "worker", 100000),
-        process(3, 1, "boot-3", "old-instance", "other", 9000000),
-        process(4, 2, "boot-4", "boot-2", "app.exe --boot", 10)
-    );
-    let records = parse(&xml).unwrap();
+fn newest_readable_rotation_slot_wins_even_before_this_logon_and_first_wins_ties() {
+    use std::time::{Duration, UNIX_EPOCH};
+    let directory = tempfile::tempdir().unwrap();
+    let sid = "S-1-5-21-9876";
+    let write = |s: &str, slot, time| {
+        let path = directory.path().join(format!("{s}_StartupInfo{slot}.xml"));
+        std::fs::write(&path, format!("slot-{slot}")).unwrap();
+        File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(UNIX_EPOCH + Duration::from_secs(time))
+            .unwrap();
+        path
+    };
     assert_eq!(
-        measure("APP.EXE --boot", &records),
+        read_latest(directory.path(), sid).unwrap_err().kind(),
+        io::ErrorKind::NotFound
+    );
+    write(sid, 1, 10);
+    let newest = write(sid, 2, 60);
+    write(sid, 5, 60);
+    write(sid, 6, 90);
+    write("S-1-5-21-1", 4, 100);
+    assert_eq!(read_latest(directory.path(), sid).unwrap(), "slot-2");
+    use std::os::windows::fs::OpenOptionsExt;
+    let _busy = File::options()
+        .read(true)
+        .share_mode(0)
+        .open(&newest)
+        .unwrap();
+    assert_eq!(read_latest(directory.path(), sid).unwrap(), "slot-5");
+}
+
+#[test]
+fn missing_and_empty_startup_files_leave_the_inventory_unmeasured() {
+    let mut entries = [
+        entry(Source::UserRun, "enabled"),
+        entry(Source::UserRun, "disabled"),
+    ];
+    entries[1].status = Status::Disabled;
+    for xml in [
+        None,
+        Some("<StartupData/>"),
+        Some("<StartupData><Process PID=\"0\"/></StartupData>"),
+    ] {
+        let data = Diagnostics::from_file(xml).unwrap();
+        assert_eq!(data.counts(), (0, 0));
+        assert!(!data.usable());
+        data.apply(&mut entries);
+        assert!(
+            entries
+                .iter()
+                .all(|e| e.impact.is_none() && e.impact_error.is_none())
+        );
+        assert_eq!(entries[0].impact_level(), None);
+        assert_eq!(entries[1].impact_level(), Some(0));
+    }
+    assert!(Diagnostics::from_file(Some("")).is_err());
+    assert!(Diagnostics::from_file(Some("<Root/>")).is_err());
+}
+
+#[test]
+fn empty_command_cdata_invalidates_the_whole_sample_even_on_the_idle_process() {
+    let idle = process(0, 0, 1, 1, "", 16_420);
+    let app = process(42, 0, 2, 0, "app.exe", 400_000);
+    let mut entries = [
+        entry(Source::UserRun, "app.exe"),
+        entry(Source::UserRun, "off.exe"),
+    ];
+    entries[1].status = Status::Disabled;
+    for records in [[idle.clone(), app.clone()], [app.clone(), idle.clone()]] {
+        let data = diagnostic(&records);
+        assert_eq!(data.counts(), (1, 1));
+        assert!(!data.usable());
+        data.apply(&mut entries);
+        assert!(
+            entries
+                .iter()
+                .all(|e| e.impact.is_none() && e.impact_error.is_none())
+        );
+        assert_eq!(entries[0].impact_level(), None);
+        assert_eq!(entries[1].impact_level(), Some(0));
+    }
+    // No text node is emitted for a self-closing field. PID 0 alone does not invalidate anything.
+    let data = diagnostic(&[idle.replace("<![CDATA[]]>", ""), app]);
+    assert!(data.usable());
+    data.apply(&mut entries);
+    assert_eq!(entries[0].impact.unwrap().cpu_us, 400_000);
+    assert_eq!(entries[0].impact_level(), Some(2));
+}
+
+#[test]
+fn first_unclaimed_matching_tree_is_charged_in_windows_registration_order() {
+    let data = diagnostic(&[
+        process(1, 0, 1, 0, "app.exe --Boot", 200_000),
+        process(2, 1, 2, 1, "worker.exe", 100_000),
+        process(3, 1, 3, 9, "wrong-parent.exe", 9_000_000),
+        process(4, 2, 4, 2, "app.exe --BOOT", 10),
+        process(5, 0, 5, 0, "app.exe --boot", 8),
+    ]);
+    let mut entries = [
+        entry(Source::UserRun, "app.exe --boot"),
+        entry(Source::MachineRun, "worker.exe"),
+        entry(Source::CommonFolder, "app.exe --boot"),
+        entry(Source::UserFolder, "\"APP.EXE\" --boot"),
+        entry(Source::UserRun, "app.exe --different"),
+    ];
+    data.apply(&mut entries);
+    assert_eq!(
+        entries[3].impact,
         Some(Usage {
-            cpu_us: 300010,
+            cpu_us: 300_010,
             disk_bytes: 300
         })
     );
-    assert_eq!(measure("app.exe --other", &records), None);
-    assert_eq!(measure("app.exe", &records), None);
+    assert_eq!(entries[2].impact.unwrap().cpu_us, 8);
+    assert!(
+        entries[0].impact.is_none() && entries[1].impact.is_none() && entries[4].impact.is_none()
+    );
+    assert!(entries.iter().all(|e| e.impact_error.is_none()));
+    data.apply(&mut entries[..2]);
+    assert_eq!(entries[1].impact.unwrap().cpu_us, 100_010);
+    assert_eq!(entries[0].impact.unwrap().cpu_us, 200_000);
 }
+
 #[test]
-fn impact_rejects_bad_units_entities_and_incomplete_xml() {
-    let valid = format!("<Root>{}</Root>", process(10, 0, "time", "", "app", 1));
-    let error = parse(&valid.replace("Units=\"us\"", "Units=\"ticks\""))
+fn zero_measurement_is_distinct_from_a_placeholder_and_survives_disabling_after_boot() {
+    let data = diagnostic(&[
+        process(42, 0, 1, 0, "app.exe", 0).replace(">100</DiskUsage>", ">0</DiskUsage>")
+    ]);
+    let mut entries = [
+        entry(Source::MachineRun, "app.exe"),
+        entry(Source::UserRun, "absent.exe"),
+    ];
+    entries[0].status = Status::Disabled;
+    data.apply(&mut entries);
+    assert_eq!(entries[0].impact, Some(Usage::default()));
+    assert_eq!(entries[0].impact_level(), Some(1));
+    assert_eq!(entries[1].impact_level(), None);
+}
+
+#[test]
+fn packaged_impact_uses_the_runtime_command_verbatim() {
+    use crate::panels::startup::runtime::Properties;
+    let data = diagnostic(&[process(1, 0, 1, 0, "app.exe", 55)]);
+    let mut entries = [entry(Source::Package, "app.exe")];
+    entries[0].package_runtime = Some(Properties {
+        state: 2,
+        executable: "app.exe".into(),
+    });
+    data.apply(&mut entries);
+    assert!(entries[0].impact.is_none());
+    entries[0].package_runtime.as_mut().unwrap().executable = "\"app.exe\"".into();
+    data.apply(&mut entries);
+    assert_eq!(entries[0].impact.unwrap().cpu_us, 55);
+}
+
+#[test]
+fn impact_commands_preserve_parameter_text_and_enforce_the_native_utf16_limit() {
+    assert_eq!(
+        Command::parse("app.exe --USER"),
+        Command::parse("\"APP.EXE\" --user")
+    );
+    assert_ne!(
+        Command::parse("app.exe --a b"),
+        Command::parse("app.exe --a  b")
+    );
+    assert_ne!(
+        Command::parse("app.exe value"),
+        Command::parse("app.exe \"value\"")
+    );
+    assert_eq!(
+        Command::parse("%SystemRoot%\\System32\\notepad.exe"),
+        Command::parse(&format!(
+            "{}\\System32\\notepad.exe",
+            std::env::var("SystemRoot").unwrap()
+        ))
+    );
+    assert!(Command::parse(&format!("app.exe {}", "x".repeat(1013))).is_some());
+    assert!(Command::parse(&format!("app.exe {}", "x".repeat(1014))).is_none());
+    let data = diagnostic(&[process(
+        1,
+        0,
+        1,
+        0,
+        &format!("app.exe {}", "🔧".repeat(507)),
+        10,
+    )]);
+    assert!(!data.usable());
+}
+
+#[test]
+fn diagnostic_fields_keep_scope_units_and_private_commands_out_of_errors() {
+    let valid = format!("<Root>{}</Root>", process(10, 0, 1, 0, "private-value", 42)).replace(
+        "</Process>",
+        "<Other><CpuUsage Units=\"us\">999</CpuUsage></Other></Process>",
+    );
+    let data = xml::parse(&valid).unwrap();
+    assert_eq!(data.records[0].cpu, Some(42));
+    assert_eq!(data.records[0].disk, Some(100));
+    let unsupported = xml::parse(&valid.replace("Units=\"us\"", "Units=\"ms\"")).unwrap();
+    assert_eq!(unsupported.counts(), (1, 0));
+    assert_eq!(unsupported.records[0].cpu, None);
+    let message = xml::parse(&valid.replace(">42</CpuUsage>", ">invalid</CpuUsage>"))
         .err()
-        .unwrap();
-    assert!(error.to_string().contains("CpuUsage"));
-    assert!(error.to_string().contains("ticks"));
-    assert!(parse(&valid.replace("PID=\"10\"", "PID=\"bad\"")).is_err());
-    assert!(parse("<!DOCTYPE test [<!ENTITY x SYSTEM 'file:///x'>]><Root/>").is_err());
-    assert!(parse("<Root><Process PID=\"1\">").is_err());
-    let escaped = valid.replace("<![CDATA[app]]>", "A&amp;B&#32;C");
-    assert_eq!(parse(&escaped).unwrap()[0].command, "A&B C");
-    let absent = valid.replace("<CpuUsage Units=\"us\">1</CpuUsage>", "");
-    assert_eq!(measure("app", &parse(&absent).unwrap()), None);
+        .unwrap()
+        .to_string();
+    assert!(
+        message.contains("CpuUsage")
+            && message.contains("字节")
+            && !message.contains("private-value")
+    );
+    assert!(xml::parse(&valid.replace("PID=\"10\"", "PID=\"bad\"")).is_err());
+    assert!(xml::parse("<!DOCTYPE test [<!ENTITY x SYSTEM 'file:///x'>]><Root/>").is_err());
+    assert!(xml::parse("<Root><Process PID=\"1\">").is_err());
+    assert!(xml::parse("<Root/>").is_err());
+    let escaped = valid.replace("<![CDATA[private-value]]>", "A&amp;B&#32;C");
+    assert_eq!(
+        xml::parse(&escaped).unwrap().records[0].command,
+        Command::parse("A&B C")
+    );
+    let bad_date = valid.replace("2026/12/02", "2026/02/31");
+    assert!(!xml::parse(&bad_date).unwrap().usable());
+}
+
+#[test]
+fn displayed_diagnostics_reuse_the_sampler_list_not_the_registration_name() {
+    let xml = format!(
+        "<Root>{}</Root>",
+        process(8, 0, 1, 0, "app.exe --boot", 450)
+    );
+    let mut display = DisplayDiagnostics::new(Diagnostics::from_xml(&xml).unwrap());
+    let entry = Entry {
+        source: crate::panels::startup::Source::UserRun,
+        key: "name".into(),
+        name: "name".into(),
+        publisher: None,
+        command: "app.exe --boot".into(),
+        path: None,
+        status: Status::Enabled,
+        disabled_at: None,
+        package_state: None,
+        package_runtime: None,
+        impact: None,
+        impact_error: Some(5),
+    };
+    let raw: Arc<[Entry]> = Arc::from([entry]);
+    let mut first = raw.clone();
+    display.apply(&mut first);
+    assert_eq!(first[0].impact.unwrap().cpu_us, 450);
+    assert_eq!(raw[0].impact_error, Some(5));
+    let mut repeat = raw.clone();
+    display.apply(&mut repeat);
+    assert!(Arc::ptr_eq(&first, &repeat));
+    let mut next = raw.clone();
+    Arc::make_mut(&mut next)[0].command = "app.exe --other".into();
+    display.apply(&mut next);
+    assert!(next[0].impact.is_none() && next[0].impact_error.is_none());
+    assert!(!Arc::ptr_eq(&next, &repeat));
+    display.leave_page();
+    assert_eq!(Arc::strong_count(&next), 1);
+    let mut back = raw.clone();
+    display.apply(&mut back);
+    assert_eq!(back[0].impact, first[0].impact);
+    assert!(!Arc::ptr_eq(&back, &first));
 }
 
 #[test]
 fn diagnostic_decoding_accepts_windows_unicode_encodings() {
     let xml = format!(
         "<?xml version=\"1.0\"?><StartupInfo>{}</StartupInfo>",
-        process(10, 0, "time", "", "应用.exe", 3)
+        process(10, 0, 1, 0, "应用.exe", 3)
     );
     let mut encodings = vec![xml.as_bytes().to_vec()];
     encodings.push([&[0xef, 0xbb, 0xbf][..], xml.as_bytes()].concat());
@@ -123,7 +344,7 @@ fn diagnostic_decoding_accepts_windows_unicode_encodings() {
     for bytes in encodings {
         let decoded = xml::decode(&bytes).unwrap();
         assert_eq!(decoded, xml);
-        assert_eq!(parse(&decoded).unwrap()[0].cpu, Some(3));
+        assert_eq!(xml::parse(&decoded).unwrap().records[0].cpu, Some(3));
     }
     assert!(
         xml::decode(&[0xff, 0xfe, 0])
@@ -136,63 +357,7 @@ fn diagnostic_decoding_accepts_windows_unicode_encodings() {
 }
 
 #[test]
-fn process_id_elements_and_known_cpu_units_are_supported() {
-    let xml = format!(
-        "<StartupInfo>{}</StartupInfo>",
-        process(10, 0, "time", "", "app.exe", 3)
-    )
-    .replace("<Process PID=\"10\">", "<Process><PID>10</PID>");
-    assert_eq!(parse(&xml).unwrap()[0].pid, 10);
-    assert_eq!(
-        parse(&xml.replace("Units=\"us\"", "Units=\"ms\"")).unwrap()[0].cpu,
-        Some(3000)
-    );
-    assert_eq!(
-        parse(&xml.replace("Units=\"us\"", "Units=\"s\"")).unwrap()[0].cpu,
-        Some(3_000_000)
-    );
-    let overflow = xml
-        .replace("Units=\"us\"", "Units=\"s\"")
-        .replace(">3</CpuUsage>", &format!(">{}</CpuUsage>", u64::MAX));
-    assert!(parse(&overflow).is_err());
-}
-
-#[test]
-fn diagnostic_fields_keep_their_scope_and_errors_omit_commands() {
-    let xml = format!(
-        "<StartupInfo>{}</StartupInfo>",
-        process(10, 0, "time", "", "private-token", 42)
-    )
-    .replace(
-        "</Process>",
-        "<Other><CpuUsage Units=\"ms\">999</CpuUsage></Other><FutureField/></Process>",
-    );
-    let records = parse(&xml).unwrap();
-    assert_eq!(records[0].cpu, Some(42));
-    assert_eq!(records[0].disk, Some(100));
-    let message = parse(&xml.replace("Units=\"us\"", "Units=\"unknown\""))
-        .err()
-        .unwrap()
-        .to_string();
-    assert!(message.contains("CpuUsage") && message.contains("字节"));
-    assert!(!message.contains("private-token"));
-    assert!(parse("<Root/>").is_err());
-}
-
-#[test]
-fn windows_idle_process_does_not_abort_startup_measurements() {
-    let idle = process(0, 0, "time", "", "", 10);
-    let app = process(42, 0, "later", "", "app.exe", 400000);
-    let records = parse(&format!("<StartupInfo>{idle}{app}</StartupInfo>")).unwrap();
-    assert_eq!(records.len(), 1);
-    assert_eq!(records[0].pid, 42);
-    assert_eq!(measure("app.exe", &records).unwrap().title(), "中");
-    let malformed = app.replace(" PID=\"42\"", "");
-    assert!(parse(&format!("<StartupInfo>{malformed}</StartupInfo>")).is_err());
-}
-
-#[test]
-fn command_identity_normalizes_quoting_but_preserves_argument_case() {
+fn running_status_normalizes_quoting_but_preserves_argument_case() {
     assert_eq!(
         arguments(r#""C:\App.exe" --boot "two words""#),
         arguments(r#"c:\app.exe --boot "two words""#)
@@ -202,7 +367,7 @@ fn command_identity_normalizes_quoting_but_preserves_argument_case() {
 }
 
 #[test]
-fn command_identity_expands_environment_variables_only_for_the_executable() {
+fn running_status_expands_environment_in_executable_and_arguments() {
     let root = std::env::var("SystemRoot").unwrap();
     let expanded = format!("{root}/System32/notepad.exe --User");
     assert_eq!(

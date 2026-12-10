@@ -1,5 +1,9 @@
 //! Read-only SRUM service access. The private ABI is loaded dynamically and
 //! restricted to Windows x64; unsupported providers produce an explicit error.
+mod apps;
+mod usage;
+mod window;
+
 use super::history::{Entry, Mode, Summary};
 use crate::win::wide;
 use std::{
@@ -7,9 +11,10 @@ use std::{
     io,
     mem::size_of,
     ptr::null_mut,
-    sync::Arc,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
+use usage::{CostBytes, Usage};
+pub use window::reset_usage;
 use windows_sys::Win32::{
     Foundation::{FILETIME, FreeLibrary, SYSTEMTIME},
     System::{
@@ -76,25 +81,34 @@ impl Drop for Library {
 #[derive(Default)]
 pub struct Cache {
     data: Option<(Instant, bool, Summary)>,
+    invalidated: bool,
+    period: window::Period,
 }
 impl Cache {
     pub fn summarize(&mut self, out: &mut Summary, all: bool, mhz: Option<u32>) {
-        if self
-            .data
-            .as_ref()
-            .is_none_or(|(at, scope, _)| *scope != all || at.elapsed() >= Duration::from_secs(60))
+        if self.invalidated
+            || self.data.as_ref().is_none_or(|(at, scope, _)| {
+                *scope != all || at.elapsed() >= Duration::from_secs(60)
+            })
         {
-            self.data = Some((Instant::now(), all, query(all, mhz)));
+            let previous = self
+                .data
+                .as_ref()
+                .filter(|(_, scope, data)| *scope == all && data.error.is_none())
+                .map(|(_, _, data)| data.entries.as_slice())
+                .unwrap_or_default();
+            let new = query(all, mhz, previous, &mut self.period);
+            self.data = Some((Instant::now(), all, new));
+            self.invalidated = false;
         }
         *out = self.data.as_ref().unwrap().2.clone();
     }
     pub fn invalidate(&mut self) {
-        self.data = None;
+        self.invalidated = true;
     }
 }
 
-fn date(seconds: u64) -> SYSTEMTIME {
-    let ticks = (seconds + 11_644_473_600) * 10_000_000;
+fn date(ticks: u64) -> SYSTEMTIME {
     let ft = FILETIME {
         dwLowDateTime: ticks as u32,
         dwHighDateTime: (ticks >> 32) as u32,
@@ -104,18 +118,28 @@ fn date(seconds: u64) -> SYSTEMTIME {
     st
 }
 
-fn query(all: bool, mhz: Option<u32>) -> Summary {
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    let since = now.saturating_sub(30 * 86400);
+fn query(all: bool, mhz: Option<u32>, previous: &[Entry], period: &mut window::Period) -> Summary {
+    let now = window::now();
     let mut summary = Summary {
-        since,
         mode: Mode::System,
         ..Summary::default()
     };
-    match read(all, &date(since), &date(now), mhz) {
+    let result = period.current(now).and_then(|window| {
+        summary.since = window::unix_seconds(window.since);
+        let known_apps = if window.starts_at_reset {
+            previous
+        } else {
+            &[]
+        };
+        read(
+            all,
+            &date(window.since),
+            &date(now),
+            usage::processor_mhz(mhz),
+            known_apps,
+        )
+    });
+    match result {
         Ok(rows) => summary.entries = rows,
         Err(e) => summary.error = Some(e.raw_os_error().unwrap_or(13)),
     }
@@ -127,6 +151,7 @@ fn read(
     start: &SYSTEMTIME,
     end: &SYSTEMTIME,
     mhz: Option<u32>,
+    known_apps: &[Entry],
 ) -> io::Result<Vec<Entry>> {
     if !cfg!(target_arch = "x86_64") || size_of::<Record>() != 64 || size_of::<Field>() != 24 {
         return Err(io::Error::from_raw_os_error(50));
@@ -159,8 +184,10 @@ fn read(
                 .ok_or_else(|| io::Error::from_raw_os_error(127))?,
         )
     };
-    let mut rows = HashMap::<String, Entry>::new();
-    for provider in [0, 1] {
+    let user_sid = all.then(current_user_sid).flatten();
+    let mut rows = HashMap::new();
+    let mut hosts = [CostBytes::default(); 2];
+    let mut load = |provider, rows: &mut HashMap<String, Usage>| -> io::Result<()> {
         let mut ptr = null_mut();
         let code = unsafe {
             query(
@@ -176,7 +203,7 @@ fn read(
             return Err(io::Error::from_raw_os_error(code as i32));
         }
         if set.0.is_null() {
-            continue;
+            return Ok(());
         }
         // Pointers are owned by the system DLL until SruFreeRecordSet. Check
         // lengths/types before dereferencing the returned native arrays.
@@ -206,31 +233,83 @@ fn read(
             if rows.len() >= 16384 && !rows.contains_key(&key) {
                 return Err(invalid());
             }
-            let name = if record.app_type == 0 {
-                identity.rsplit('\\').next().unwrap_or(&identity)
-            } else {
-                identity.split('_').next().unwrap_or(&identity)
-            };
-            let row = rows.entry(key.clone()).or_insert_with(|| Entry {
-                key: Arc::from(key),
-                name: Arc::from(name),
-                cpu: 0,
-                received: None,
-                sent: None,
-                metered: None,
-                unmetered: None,
-                cpu_available: false,
-                local: true,
-            });
+            let local = !all
+                || user_sid.as_ref().is_some_and(|sid| {
+                    !record.sid.is_null()
+                        && record.sid_length as usize == sid.len()
+                        && (unsafe { std::slice::from_raw_parts(record.sid, sid.len()) })
+                            == sid.as_slice()
+                });
+            let row = rows
+                .entry(key)
+                .or_insert_with(|| Usage::from_record(&identity, record.app_type));
+            row.local |= local;
             let fields = if record.count == 0 {
                 &[]
             } else {
                 unsafe { std::slice::from_raw_parts(record.fields, record.count as usize) }
             };
-            accumulate(row, provider, fields, mhz)?;
+            row.accumulate(provider, fields, &mut hosts)?;
+        }
+        Ok(())
+    };
+    load(0, &mut rows)?;
+    load(1, &mut rows)?;
+    // The WPN provider is optional. Discard its whole result on a schema
+    // mismatch without dropping independently validated CPU/network data.
+    let mut notification_rows = HashMap::new();
+    let notifications_available = load(2, &mut notification_rows).is_ok();
+    if notifications_available {
+        usage::deduct_notification_traffic(&mut rows, hosts);
+        for (key, notification) in notification_rows {
+            match rows.entry(key) {
+                std::collections::hash_map::Entry::Occupied(mut app) => {
+                    app.get_mut().merge(notification)
+                }
+                std::collections::hash_map::Entry::Vacant(app) => {
+                    app.insert(notification);
+                }
+            }
         }
     }
-    Ok(rows.into_values().collect())
+    retain_reset_rows(&mut rows, known_apps);
+    if let Ok(catalog) = apps::Catalog::read() {
+        catalog.apply(&mut rows);
+    }
+    Ok(rows
+        .into_iter()
+        .map(|(key, app)| app.finish(key, mhz, notifications_available))
+        .collect())
+}
+
+// Clearing the native view zeros its existing app rows. Only identities from
+// the same user scope may survive the reset; all metrics come from the new query.
+fn retain_reset_rows(rows: &mut HashMap<String, Usage>, known_apps: &[Entry]) {
+    for app in known_apps {
+        if !rows.contains_key(app.key.as_ref()) {
+            let mut usage = Usage::new(&app.name);
+            usage.local = app.local();
+            usage.kind = app.system_kind.unwrap_or_default();
+            rows.insert(app.key.to_string(), usage);
+        }
+    }
+}
+
+fn current_user_sid() -> Option<Vec<u8>> {
+    use windows_sys::Win32::{
+        Foundation::LocalFree,
+        Security::{Authorization::ConvertStringSidToSidW, GetLengthSid},
+        System::Threading::GetCurrentProcess,
+    };
+    let string = super::startup::impact::process_sid(unsafe { GetCurrentProcess() }).ok()?;
+    let mut sid = std::ptr::null_mut();
+    if unsafe { ConvertStringSidToSidW(crate::win::wide(&string).as_ptr(), &mut sid) } == 0 {
+        return None;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(sid.cast::<u8>(), GetLengthSid(sid) as usize) }
+        .to_vec();
+    unsafe { LocalFree(sid) };
+    Some(bytes)
 }
 
 fn invalid() -> io::Error {
@@ -247,51 +326,6 @@ fn integer(fields: &[Field], id: u32, kind: u32) -> io::Result<u64> {
         field.value
     })
 }
-fn add(target: &mut Option<u64>, value: u64) {
-    *target = Some(target.unwrap_or(0).saturating_add(value));
-}
-fn accumulate(
-    row: &mut Entry,
-    provider: u32,
-    fields: &[Field],
-    mhz: Option<u32>,
-) -> io::Result<()> {
-    if provider == 0 {
-        let sent = integer(fields, 3, 1)?;
-        let received = integer(fields, 4, 1)?;
-        let metered = integer(fields, 2, 0)? & 1 != 0;
-        add(&mut row.sent, sent);
-        add(&mut row.received, received);
-        add(
-            &mut row.metered,
-            if metered {
-                sent.saturating_add(received)
-            } else {
-                0
-            },
-        );
-        add(
-            &mut row.unmetered,
-            if metered {
-                0
-            } else {
-                sent.saturating_add(received)
-            },
-        );
-    } else {
-        let cycles = integer(fields, 0, 1)?.saturating_add(integer(fields, 1, 1)?);
-        if let Some(mhz) = mhz.filter(|&n| n != 0) {
-            // SRUM stores cycles, not 100 ns process times. Convert using the
-            // nominal processor frequency and label this estimate in the UI.
-            let ticks =
-                (u128::from(cycles) * 10 / u128::from(mhz)).min(u128::from(u64::MAX)) as u64;
-            row.cpu = row.cpu.saturating_add(ticks);
-            row.cpu_available = true;
-        }
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 #[path = "../../../tests/task-manager/system_history.rs"]
 mod tests;

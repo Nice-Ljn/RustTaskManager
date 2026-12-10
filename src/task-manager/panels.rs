@@ -36,20 +36,20 @@ impl Page {
 
     pub fn title(self) -> &'static str {
         match self {
-            Self::Processes => "进程",
-            Self::Performance => "性能",
-            Self::History => "应用历史记录",
-            Self::Startup => "启动应用",
-            Self::Users => "用户",
-            Self::Details => "详细信息",
-            Self::Services => "服务",
-            Self::Settings => "设置",
+            Self::Processes => crate::i18n::text("进程"),
+            Self::Performance => crate::i18n::text("性能"),
+            Self::History => crate::i18n::text("应用历史记录"),
+            Self::Startup => crate::i18n::text("启动应用"),
+            Self::Users => crate::i18n::text("用户"),
+            Self::Details => crate::i18n::text("详细信息"),
+            Self::Services => crate::i18n::text("服务"),
+            Self::Settings => crate::i18n::text("设置"),
         }
     }
 
     pub fn nav_label(self) -> &'static str {
         match self {
-            Self::History => "应用历史",
+            Self::History => crate::i18n::text("应用历史"),
             _ => self.title(),
         }
     }

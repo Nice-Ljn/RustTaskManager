@@ -1,5 +1,7 @@
-use std::sync::Arc;
+use super::{from_wide, wide};
+use std::{path::Path, sync::Arc};
 use windows_sys::Win32::Foundation::HWND;
+use windows_sys::Win32::Storage::FileSystem::QueryDosDeviceW;
 
 pub(crate) fn indirect_name(source: &str) -> Option<String> {
     use windows_sys::Win32::UI::Shell::SHLoadIndirectString;
@@ -56,4 +58,76 @@ pub(crate) fn window_property(window: HWND, property: u32) -> Option<String> {
         windows_sys::Win32::System::Com::CoTaskMemFree(text.0.cast());
         (!identity.is_empty()).then_some(identity)
     }
+}
+
+pub(crate) fn package_family(full_name: &str) -> Option<String> {
+    use windows_sys::Win32::Storage::Packaging::Appx::PackageFamilyNameFromFullName;
+    if full_name.chars().any(char::is_control) {
+        return None;
+    }
+    let mut family = [0u16; 256];
+    let mut length = family.len() as u32;
+    let result = unsafe {
+        PackageFamilyNameFromFullName(wide(full_name).as_ptr(), &mut length, family.as_mut_ptr())
+    };
+    (result == 0).then(|| from_wide(&family))
+}
+
+pub(crate) fn package_installed(family: &str) -> bool {
+    use std::ptr::null_mut;
+    use windows_sys::Win32::{
+        Foundation::ERROR_INSUFFICIENT_BUFFER, Storage::Packaging::Appx::GetPackagesByPackageFamily,
+    };
+    let (mut count, mut length) = (0, 0);
+    let status = unsafe {
+        GetPackagesByPackageFamily(
+            wide(family).as_ptr(),
+            &mut count,
+            null_mut(),
+            &mut length,
+            null_mut(),
+        )
+    };
+    status == ERROR_INSUFFICIENT_BUFFER && count != 0
+}
+
+pub(crate) fn shell_identity(identity: &str) -> Option<String> {
+    if identity.is_empty() || identity.chars().any(char::is_control) {
+        return None;
+    }
+    if identity.starts_with("shell:AppsFolder\\") {
+        return Some(identity.into());
+    }
+    if identity.contains('!') && !identity.contains(['\\', '/']) {
+        return Some(format!("shell:AppsFolder\\{identity}"));
+    }
+    if identity.to_ascii_lowercase().starts_with("\\device\\") {
+        for drive in b'A'..=b'Z' {
+            let drive = format!("{}:", drive as char);
+            let mut buffer = [0u16; 32768];
+            if unsafe {
+                QueryDosDeviceW(
+                    wide(&drive).as_ptr(),
+                    buffer.as_mut_ptr(),
+                    buffer.len() as u32,
+                )
+            } == 0
+            {
+                continue;
+            }
+            let device = from_wide(&buffer);
+            if let Some(rest) = strip_device(identity, &device) {
+                return Some(format!("{drive}{rest}"));
+            }
+        }
+        return None;
+    }
+    let identity = identity.strip_prefix("\\??\\").unwrap_or(identity);
+    Path::new(identity).is_absolute().then(|| identity.into())
+}
+
+pub(crate) fn strip_device<'a>(identity: &'a str, device: &str) -> Option<&'a str> {
+    let prefix = identity.get(..device.len())?;
+    let rest = identity.get(device.len()..)?;
+    (prefix.eq_ignore_ascii_case(device) && rest.starts_with('\\')).then_some(rest)
 }

@@ -26,9 +26,15 @@ pub struct Catalog {
     refreshed: Option<Instant>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostedService {
+    pub name: Arc<str>,
+    pub display: Arc<str>,
+}
+
 #[derive(Default)]
 pub struct HostNames {
-    entries: HashMap<u32, Vec<Arc<str>>>,
+    entries: HashMap<u32, Arc<[HostedService]>>,
     refreshed: Option<Instant>,
     captured: u64,
 }
@@ -49,33 +55,50 @@ impl HostNames {
         };
         self.captured = crate::win::ticks(time);
         if let Ok(entries) = enumerate() {
+            let mut hosts = HashMap::<u32, Vec<HostedService>>::new();
             for entry in entries.into_iter().filter(|e| e.pid != 0) {
-                self.entries
-                    .entry(entry.pid)
-                    .or_default()
-                    .push(entry.description);
+                hosts.entry(entry.pid).or_default().push(HostedService {
+                    name: entry.name,
+                    display: entry.description,
+                });
             }
-        }
-        for names in self.entries.values_mut() {
-            names.sort();
-            names.dedup();
+            self.entries
+                .extend(hosts.into_iter().map(|(pid, mut services)| {
+                    services.sort_by(|a, b| {
+                        a.display.cmp(&b.display).then_with(|| a.name.cmp(&b.name))
+                    });
+                    (pid, services.into())
+                }));
         }
     }
 
-    pub fn label(&self, id: crate::model::ProcessId, command: Option<&str>) -> Option<Arc<str>> {
+    pub fn members(&self, id: crate::model::ProcessId) -> Option<&Arc<[HostedService]>> {
         if id.started == 0 || id.started > self.captured {
             return None;
         }
-        let names = self.entries.get(&id.pid)?;
-        let first = names.first()?;
+        self.entries.get(&id.pid)
+    }
+
+    pub fn label(&self, id: crate::model::ProcessId, command: Option<&str>) -> Option<Arc<str>> {
+        let names = self.members(id)?;
+        let first = &names.first()?.display;
         Some(
             if names.len() == 1 {
-                format!("服务主机: {first}")
+                crate::local_format!(
+                    "服务主机: {first}",
+                    "服務主機: {first}",
+                    "Service Host: {first}"
+                )
             } else {
                 let group = command
                     .and_then(host_group)
                     .unwrap_or_else(|| first.clone());
-                format!("服务主机: {group} ({})", names.len())
+                crate::local_format!(
+                    "服务主机: {group} ({})",
+                    "服務主機: {group} ({})",
+                    "Service Host: {group} ({})",
+                    names.len()
+                )
             }
             .into(),
         )
@@ -151,14 +174,14 @@ fn host_group(command: &str) -> Option<Arc<str>> {
 impl Service {
     pub fn status(&self) -> &'static str {
         match self.state {
-            SERVICE_STOPPED => "已停止",
-            SERVICE_START_PENDING => "正在启动",
-            SERVICE_STOP_PENDING => "正在停止",
-            SERVICE_RUNNING => "正在运行",
-            SERVICE_CONTINUE_PENDING => "正在继续",
-            SERVICE_PAUSE_PENDING => "正在暂停",
-            SERVICE_PAUSED => "已暂停",
-            _ => "未知",
+            SERVICE_STOPPED => crate::i18n::text("已停止"),
+            SERVICE_START_PENDING => crate::i18n::text("正在启动"),
+            SERVICE_STOP_PENDING => crate::i18n::text("正在停止"),
+            SERVICE_RUNNING => crate::i18n::text("正在运行"),
+            SERVICE_CONTINUE_PENDING => crate::i18n::text("正在继续"),
+            SERVICE_PAUSE_PENDING => crate::i18n::text("正在暂停"),
+            SERVICE_PAUSED => crate::i18n::text("已暂停"),
+            _ => crate::i18n::text("未知"),
         }
     }
 }
@@ -230,7 +253,7 @@ pub fn enumerate() -> io::Result<Vec<Service>> {
         if count as usize > bytes / size_of::<ENUM_SERVICE_STATUS_PROCESSW>() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "无效的服务枚举数据",
+                crate::i18n::text("无效的服务枚举数据"),
             ));
         }
         // The SCM fills this aligned buffer with records and their strings.
@@ -289,7 +312,10 @@ pub fn change(name: &str, change: Change) -> io::Result<()> {
                 let until = Instant::now() + Duration::from_secs(10);
                 while status(&service)? != SERVICE_STOPPED {
                     if Instant::now() >= until {
-                        return Err(io::Error::new(io::ErrorKind::TimedOut, "等待服务停止超时"));
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            crate::i18n::text("等待服务停止超时"),
+                        ));
                     }
                     std::thread::sleep(Duration::from_millis(150));
                 }

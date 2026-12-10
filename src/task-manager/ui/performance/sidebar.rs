@@ -174,9 +174,9 @@ fn network_summary(sent: Option<f64>, received: Option<f64>, compact: bool) -> S
         )
     };
     let (send, receive) = if compact {
-        ("发", "收")
+        (crate::i18n::text("发"), crate::i18n::text("收"))
     } else {
-        ("发送:", "接收:")
+        (crate::i18n::text("发送:"), crate::i18n::text("接收:"))
     };
     format!("{send} {}  {receive} {} {unit}", rate(sent), rate(received))
 }

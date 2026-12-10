@@ -63,9 +63,14 @@ fn disk_number(instance: &str) -> Option<u32> {
 pub(super) fn title(instance: &str) -> String {
     let instance = instance.trim();
     if let Some((number, volumes)) = instance.split_once(' ') {
-        format!("磁盘 {number} ({})", volumes.trim())
+        crate::local_format!(
+            "磁盘 {number} ({})",
+            "磁碟 {number} ({})",
+            "Disk {number} ({})",
+            volumes.trim()
+        )
     } else {
-        format!("磁盘 {instance}")
+        crate::local_format!("磁盘 {instance}", "磁碟 {instance}", "Disk {instance}")
     }
 }
 

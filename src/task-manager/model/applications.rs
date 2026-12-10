@@ -113,8 +113,12 @@ impl Applications {
                 .members
                 .sort_unstable_by(|&a, &b| sort.compare(&processes[a], &processes[b]));
         }
-        self.expanded
-            .retain(|id| self.items.iter().any(|app| app.summary.id == *id));
+        self.expanded.retain(|id| {
+            self.items.iter().any(|app| app.summary.id == *id)
+                || by_pid
+                    .get(&id.pid)
+                    .is_some_and(|&i| processes[i].id == *id && !processes[i].services.is_empty())
+        });
         rows.clear();
         for (index, application) in self.items.iter().enumerate() {
             if application
@@ -130,7 +134,8 @@ impl Applications {
             }
         }
         rows.extend(processes.iter().enumerate().filter_map(|(index, p)| {
-            (owners[index].is_none() && matches(p, search)).then_some(Row::Process(index))
+            (p.id.pid != 0 && owners[index].is_none() && matches(p, search))
+                .then_some(Row::Process(index))
         }));
         let record = |row: Row| match row {
             Row::Application(index) => &self.items[index].summary,
@@ -166,6 +171,14 @@ impl Applications {
             }
             for row in members {
                 rows.push(row);
+                if let Row::Process(i) = row {
+                    let host = &processes[i];
+                    if self.expanded.contains(&host.id) || !search.is_empty() {
+                        rows.extend(
+                            (0..host.services.len()).map(|service| Row::Service(i, service)),
+                        );
+                    }
+                }
                 if let Row::Application(index) = row {
                     let application = &self.items[index];
                     if !search.is_empty() || self.expanded.contains(&application.summary.id) {
@@ -183,18 +196,27 @@ impl Applications {
 fn matches(process: &Process, search: &str) -> bool {
     search.is_empty()
         || search.parse::<u32>().ok() == Some(process.id.pid)
-        || [
-            &*process.name,
-            process.label(),
-            process.publisher.as_deref().unwrap_or(""),
-            process.application.as_deref().unwrap_or(""),
-        ]
-        .iter()
-        .any(|text| {
-            text.as_bytes()
-                .windows(search.len())
-                .any(|part| part.eq_ignore_ascii_case(search.as_bytes()))
-        })
+        || process
+            .windows
+            .iter()
+            .map(|(_, title)| title.as_str())
+            .chain(
+                process
+                    .services
+                    .iter()
+                    .flat_map(|s| [s.name.as_ref(), s.display.as_ref()]),
+            )
+            .chain([
+                &*process.name,
+                process.label(),
+                process.publisher.as_deref().unwrap_or(""),
+                process.application.as_deref().unwrap_or(""),
+            ])
+            .any(|text| {
+                text.as_bytes()
+                    .windows(search.len())
+                    .any(|part| part.eq_ignore_ascii_case(search.as_bytes()))
+            })
 }
 
 fn aggregate(application: &mut Application, processes: &[Process]) {
@@ -207,6 +229,9 @@ fn aggregate(application: &mut Application, processes: &[Process]) {
     };
     summary.memory = sum(|p| p.memory);
     summary.disk = sum(|p| p.disk);
+    summary.disk_activity = members.iter().try_fold(0.0f64, |total, &i| {
+        Some((total + processes[i].disk_activity?).min(100.0))
+    });
     summary.network = sum(|p| p.network);
     summary.cpu = members.iter().try_fold(0.0f64, |total, &i| {
         Some((total + processes[i].cpu?).min(100.0))
@@ -217,6 +242,16 @@ fn aggregate(application: &mut Application, processes: &[Process]) {
         .max_by(|(_, a), (_, b)| a.total_cmp(b));
     summary.gpu = gpu.map(|(_, value)| value);
     summary.gpu_engine = gpu.and_then(|(i, _)| processes[i].gpu_engine.clone());
+    let npu = members
+        .iter()
+        .filter_map(|&i| processes[i].npu.map(|v| (i, v)))
+        .max_by(|(_, a), (_, b)| a.total_cmp(b));
+    summary.npu = npu.map(|(_, v)| v);
+    summary.npu_engine = npu.and_then(|(i, _)| processes[i].npu_engine.clone());
+    summary.power = super::power::score(summary.cpu, summary.disk_activity, summary.gpu);
+    summary.power_trend = members.iter().try_fold(0.0f64, |sum, &i| {
+        Some((sum + processes[i].power_trend?).min(100.0))
+    });
     summary.hung = members.iter().any(|&i| processes[i].hung);
     summary.suspended = members
         .iter()

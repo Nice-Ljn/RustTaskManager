@@ -33,6 +33,15 @@ fn process_actions_validate_identity_and_restore_priority() {
         pid,
         started: win::ticks(start),
     };
+    let stale = ProcessId {
+        started: id.started - 1,
+        ..id
+    };
+    assert!(!debugger::registered(stale));
+    assert_eq!(
+        debugger::attach(stale).unwrap_err().kind(),
+        io::ErrorKind::NotFound
+    );
 
     assert_eq!(
         end_task(ProcessId {

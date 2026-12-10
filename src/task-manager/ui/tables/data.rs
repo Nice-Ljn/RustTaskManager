@@ -21,6 +21,8 @@ pub(super) enum Field {
     Network,
     Gpu,
     GpuEngine,
+    Npu,
+    NpuEngine,
     Received,
     Sent,
     NetworkTotal,
@@ -28,6 +30,8 @@ pub(super) enum Field {
     StartupImpact,
     StartupCpu,
     StartupDisk,
+    DisabledAt,
+    RunningNow,
     Metered,
     Unmetered,
     Source,
@@ -71,73 +75,93 @@ pub(super) enum Field {
     SharedCommit,
     Dep,
     InJob,
+    PackageName,
+    ShadowStack,
+    TotalGpuMemory,
+    TileBytes,
+    CpuUtility,
+    OsContext,
+    DedicatedNpu,
+    SharedNpu,
 }
 
 impl Field {
     pub(super) fn title(self) -> &'static str {
         use Field::*;
         match self {
-            Name => "名称",
+            Name => crate::i18n::text("名称"),
             Pid => "PID",
-            Status => "状态",
+            Status => crate::i18n::text("状态"),
             Cpu => "CPU",
-            CpuTime => "CPU 时间",
-            PrivateMemory => "内存（专用）",
-            WorkingSet => "工作集",
-            Commit => "提交大小",
-            Disk => "磁盘",
-            Network | NetworkTotal => "网络",
+            CpuTime => crate::i18n::text("CPU 时间"),
+            CpuUtility => crate::i18n::text("CPU 实用工具"),
+            OsContext => crate::i18n::text("操作系统上下文"),
+            DedicatedNpu => crate::i18n::text("专用 NPU 内存"),
+            SharedNpu => crate::i18n::text("共享 NPU 内存"),
+            PrivateMemory => crate::i18n::text("内存（专用）"),
+            WorkingSet => crate::i18n::text("工作集"),
+            Commit => crate::i18n::text("提交大小"),
+            Disk => crate::i18n::text("磁盘"),
+            Network | NetworkTotal => crate::i18n::text("网络"),
             Gpu => "GPU",
-            GpuEngine => "GPU 引擎",
-            Received => "接收",
-            Sent => "发送",
-            Publisher => "发布者",
-            StartupImpact => "启动影响",
-            StartupCpu => "启动 CPU 时间",
-            StartupDisk => "启动磁盘 I/O",
-            Metered => "计量网络",
-            Unmetered => "非计量网络",
-            Source => "来源",
-            Command => "命令行 / 路径",
-            Session => "会话",
-            Client => "客户端名称",
-            SessionId => "会话 ID",
-            Owner => "用户名",
-            Priority => "优先级",
-            Threads => "线程",
-            Handles => "句柄",
-            ParentPid => "父进程 PID",
-            Architecture => "体系结构",
-            Description => "描述",
-            ImagePath => "映像路径名称",
-            PeakWorkingSet => "峰值工作集",
-            PagedPool => "分页池",
-            NonpagedPool => "非分页池",
-            PageFaults => "页面错误",
-            PageFaultDelta => "页面错误增量",
-            Cycles => "CPU 周期",
-            CycleDelta => "CPU 周期增量",
-            IoReads => "I/O 读取次数",
-            IoWrites => "I/O 写入次数",
-            IoOther => "I/O 其他次数",
-            IoReadBytes => "I/O 读取字节",
-            IoWriteBytes => "I/O 写入字节",
-            IoOtherBytes => "I/O 其他字节",
-            GdiObjects => "GDI 对象",
-            UserObjects => "USER 对象",
-            Elevated => "已提升",
-            Virtualization => "UAC 虚拟化",
-            ServiceGroup => "组",
-            Protection => "进程保护",
-            DpiAwareness => "DPI 感知",
-            DedicatedGpu => "专用 GPU 内存",
-            SharedGpu => "共享 GPU 内存",
-            WorkingSetDelta => "工作集增量",
-            PrivateWorkingSet => "专用工作集",
-            SharedWorkingSet => "可共享工作集",
-            SharedCommit => "共享提交",
-            Dep => "数据执行保护",
-            InJob => "作业对象",
+            GpuEngine => crate::i18n::text("GPU 引擎"),
+            Npu => "NPU",
+            NpuEngine => crate::i18n::text("NPU 引擎"),
+            Received => crate::i18n::text("接收"),
+            Sent => crate::i18n::text("发送"),
+            Publisher => crate::i18n::text("发布者"),
+            StartupImpact => crate::i18n::text("启动影响"),
+            StartupCpu => crate::i18n::text("启动时的 CPU"),
+            StartupDisk => crate::i18n::text("启动时的磁盘 I/O"),
+            DisabledAt => crate::i18n::text("禁用时间"),
+            RunningNow => crate::i18n::text("立即运行"),
+            Metered => crate::i18n::text("计量网络"),
+            Unmetered => crate::i18n::text("非计量网络"),
+            TileBytes => crate::i18n::text("磁贴更新"),
+            Source => crate::i18n::text("来源"),
+            Command => crate::i18n::text("命令行 / 路径"),
+            Session => crate::i18n::text("会话"),
+            Client => crate::i18n::text("客户端名称"),
+            SessionId => crate::i18n::text("会话 ID"),
+            Owner => crate::i18n::text("用户名"),
+            Priority => crate::i18n::text("优先级"),
+            Threads => crate::i18n::text("线程"),
+            Handles => crate::i18n::text("句柄"),
+            ParentPid => crate::i18n::text("父进程 PID"),
+            Architecture => crate::i18n::text("体系结构"),
+            Description => crate::i18n::text("描述"),
+            ImagePath => crate::i18n::text("映像路径名称"),
+            PeakWorkingSet => crate::i18n::text("峰值工作集"),
+            PagedPool => crate::i18n::text("分页池"),
+            NonpagedPool => crate::i18n::text("非分页池"),
+            PageFaults => crate::i18n::text("页面错误"),
+            PageFaultDelta => crate::i18n::text("页面错误增量"),
+            Cycles => crate::i18n::text("CPU 周期"),
+            CycleDelta => crate::i18n::text("CPU 周期增量"),
+            IoReads => crate::i18n::text("I/O 读取次数"),
+            IoWrites => crate::i18n::text("I/O 写入次数"),
+            IoOther => crate::i18n::text("I/O 其他次数"),
+            IoReadBytes => crate::i18n::text("I/O 读取字节"),
+            IoWriteBytes => crate::i18n::text("I/O 写入字节"),
+            IoOtherBytes => crate::i18n::text("I/O 其他字节"),
+            GdiObjects => crate::i18n::text("GDI 对象"),
+            UserObjects => crate::i18n::text("USER 对象"),
+            Elevated => crate::i18n::text("已提升"),
+            Virtualization => crate::i18n::text("UAC 虚拟化"),
+            ServiceGroup => crate::i18n::text("组"),
+            Protection => crate::i18n::text("进程保护"),
+            DpiAwareness => crate::i18n::text("DPI 感知"),
+            DedicatedGpu => crate::i18n::text("专用 GPU 内存"),
+            SharedGpu => crate::i18n::text("共享 GPU 内存"),
+            WorkingSetDelta => crate::i18n::text("工作集增量"),
+            PrivateWorkingSet => crate::i18n::text("专用工作集"),
+            SharedWorkingSet => crate::i18n::text("可共享工作集"),
+            SharedCommit => crate::i18n::text("共享提交"),
+            Dep => crate::i18n::text("数据执行保护"),
+            InJob => crate::i18n::text("作业对象"),
+            PackageName => crate::i18n::text("包全名"),
+            ShadowStack => crate::i18n::text("硬件强制堆栈保护"),
+            TotalGpuMemory => crate::i18n::text("GPU 内存"),
         }
     }
 
@@ -145,9 +169,11 @@ impl Field {
         use Field::*;
         match self {
             Name => 196,
-            Description | Command | ImagePath => 292,
-            Publisher | Owner => 174,
-            Status | Source | Client | GpuEngine => 126,
+            Description | Command | ImagePath | PackageName => 292,
+            ShadowStack => 150,
+            DisabledAt => 160,
+            Publisher | Owner | OsContext | DedicatedNpu | SharedNpu => 174,
+            Status | Source | Client | GpuEngine | NpuEngine => 126,
             Session | PrivateMemory | WorkingSet | Commit | CpuTime | Architecture | StartupCpu
             | StartupDisk | WorkingSetDelta | PrivateWorkingSet | SharedWorkingSet
             | SharedCommit | Dep => 112,
@@ -167,13 +193,16 @@ impl Field {
                 | Disk
                 | Network
                 | Gpu
+                | Npu
                 | Received
                 | Sent
                 | NetworkTotal
                 | Metered
                 | Unmetered
+                | TileBytes
                 | StartupCpu
                 | StartupDisk
+                | DisabledAt
                 | SessionId
                 | Threads
                 | Handles
@@ -195,6 +224,10 @@ impl Field {
                 | UserObjects
                 | DedicatedGpu
                 | SharedGpu
+                | CpuUtility
+                | DedicatedNpu
+                | SharedNpu
+                | TotalGpuMemory
                 | WorkingSetDelta
                 | PrivateWorkingSet
                 | SharedWorkingSet
@@ -214,16 +247,19 @@ pub(super) fn columns(page: Page) -> &'static [Field] {
             Unmetered,
             Received,
             Sent,
+            TileBytes,
         ],
         Page::Startup => &[
             Name,
             Publisher,
             Status,
             StartupImpact,
-            StartupCpu,
             StartupDisk,
+            StartupCpu,
             Source,
             Command,
+            DisabledAt,
+            RunningNow,
         ],
         Page::Users => &[
             Name,
@@ -286,6 +322,15 @@ pub(super) const EXTRA_DETAILS: &[Field] = &[
     Field::SharedCommit,
     Field::Dep,
     Field::InJob,
+    Field::PackageName,
+    Field::ShadowStack,
+    Field::TotalGpuMemory,
+    Field::Npu,
+    Field::NpuEngine,
+    Field::CpuUtility,
+    Field::OsContext,
+    Field::DedicatedNpu,
+    Field::SharedNpu,
 ];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -306,11 +351,12 @@ impl Row {
                     Record::Process(snapshot.processes.get(index)?, false)
                 }
                 PanelData::History(table) if page == Page::History => {
-                    Record::History(table.entries.get(index)?)
+                    Record::History(table.entries.get(index)?, table.mode)
                 }
-                PanelData::Startup(table) if page == Page::Startup => {
-                    Record::Startup(table.get(index)?)
-                }
+                PanelData::Startup(table) if page == Page::Startup => Record::Startup(
+                    table.get(index)?,
+                    snapshot.startup_running.get(index).copied().flatten(),
+                ),
                 PanelData::Users(table) if page == Page::Users => Record::User(table.get(index)?),
                 PanelData::Services(table) if page == Page::Services => {
                     Record::Service(table.get(index)?)
@@ -324,8 +370,8 @@ impl Row {
 
 #[derive(Clone, Copy)]
 pub(super) enum Record<'a> {
-    History(&'a history::Entry),
-    Startup(&'a startup::Entry),
+    History(&'a history::Entry, history::Mode),
+    Startup(&'a startup::Entry, Option<bool>),
     User(&'a sessions::User),
     Process(&'a Process, bool),
     Service(&'a services::Service),
@@ -334,9 +380,9 @@ pub(super) enum Record<'a> {
 impl<'a> Record<'a> {
     pub(super) fn name(&self) -> &str {
         match self {
-            Self::History(row) => &row.name,
-            Self::Startup(row) => &row.name,
-            Self::User(row) => &row.account,
+            Self::History(row, _) => &row.name,
+            Self::Startup(row, _) => &row.name,
+            Self::User(row) => &row.name,
             Self::Process(row, _) => &row.name,
             Self::Service(row) => &row.name,
         }
@@ -364,8 +410,8 @@ impl<'a> Record<'a> {
             return true;
         }
         match self {
-            Self::History(row) => contains(&row.key),
-            Self::Startup(row) => {
+            Self::History(row, _) => contains(&row.key),
+            Self::Startup(row, _) => {
                 contains(&row.command)
                     || row.publisher.as_deref().is_some_and(contains)
                     || contains(row.status.title())
@@ -392,30 +438,58 @@ impl<'a> Record<'a> {
 
     pub(super) fn value(self, field: Field) -> Value<'a> {
         use Field::*;
-        use Value::{Bytes, CpuTicks, Integer, Text};
+        use Value::{Bytes, CpuTicks, HistoryBytes, HistoryTime, Integer, Text};
         match (self, field) {
-            (Self::History(row), Name) => Text(&row.name),
-            (Self::History(row), CpuTime) => {
-                optional(row.cpu_available.then_some(row.cpu), CpuTicks)
+            (Self::History(row, _), Name) => Text(&row.name),
+            (Self::History(row, mode), CpuTime) => {
+                let format = if mode == history::Mode::System {
+                    HistoryTime
+                } else {
+                    CpuTicks
+                };
+                optional(row.cpu_available.then_some(row.cpu), format)
             }
-            (Self::History(row), Metered) => optional(row.metered, Bytes),
-            (Self::History(row), Unmetered) => optional(row.unmetered, Bytes),
-            (Self::History(row), NetworkTotal) => optional(row.network(), Bytes),
-            (Self::History(row), Received) => optional(row.received, Bytes),
-            (Self::History(row), Sent) => optional(row.sent, Bytes),
-
-            (Self::Startup(row), Name) => Text(&row.name),
-            (Self::Startup(row), Publisher) => optional(row.publisher.as_deref(), Text),
-            (Self::Startup(row), Status) => Text(row.status.title()),
-            (Self::Startup(row), StartupImpact) => Text(row.impact_title()),
-            (Self::Startup(row), StartupCpu) => {
-                optional(row.impact.map(|u| u.cpu_us.saturating_mul(10)), CpuTicks)
+            (Self::History(row, mode), column) => {
+                let bytes = match column {
+                    Metered => row.metered,
+                    Unmetered => row.unmetered,
+                    TileBytes => row.tile_bytes,
+                    NetworkTotal => row.network(),
+                    Received => row.received,
+                    Sent => row.sent,
+                    _ => None,
+                };
+                optional(
+                    bytes,
+                    if mode == history::Mode::System {
+                        HistoryBytes
+                    } else {
+                        Bytes
+                    },
+                )
             }
-            (Self::Startup(row), StartupDisk) => optional(row.impact.map(|u| u.disk_bytes), Bytes),
-            (Self::Startup(row), Source) => Text(row.source()),
-            (Self::Startup(row), Command) => Text(&row.command),
+            (Self::Startup(_, value), RunningNow) => optional(value, |v| {
+                Text(if v {
+                    crate::i18n::text("是")
+                } else {
+                    crate::i18n::text("否")
+                })
+            }),
+            (Self::Startup(row, _), Name) => Text(&row.name),
+            (Self::Startup(row, _), Publisher) => optional(row.publisher.as_deref(), Text),
+            (Self::Startup(row, _), Status) => Text(row.status.title()),
+            (Self::Startup(row, _), StartupImpact) => Value::Impact(row.impact_level()),
+            (Self::Startup(row, _), StartupCpu) => {
+                Value::StartupCpu(row.impact.unwrap_or_default().cpu_us)
+            }
+            (Self::Startup(row, _), StartupDisk) => {
+                Value::StartupDisk(row.impact.unwrap_or_default().disk_bytes)
+            }
+            (Self::Startup(row, _), Source) => Text(row.source()),
+            (Self::Startup(row, _), DisabledAt) => optional(row.disabled_at, Value::FileTime),
+            (Self::Startup(row, _), Command) => Text(&row.command),
 
-            (Self::User(row), Name) => Text(&row.account),
+            (Self::User(row), Name) => Text(&row.name),
             (Self::User(row), Status) => Text(row.status),
             (Self::User(row), Cpu) => optional(row.cpu, Value::Percent),
             (Self::User(row), PrivateMemory) => optional(row.memory, Bytes),
@@ -427,10 +501,16 @@ impl<'a> Record<'a> {
 
             (Self::Process(row, _), Name) => Text(&row.name),
             (Self::Process(row, _), Pid) => Integer(row.id.pid.into()),
-            (Self::Process(row, _), Status) if row.hung => Text("未响应"),
-            (Self::Process(row, _), Status) if row.suspended == Some(true) => Text("已挂起"),
-            (Self::Process(row, _), Status) if row.efficient == Some(true) => Text("效率模式"),
-            (Self::Process(row, false), Status) if row.id.started != 0 => Text("正在运行"),
+            (Self::Process(row, _), Status) if row.hung => Text(crate::i18n::text("未响应")),
+            (Self::Process(row, _), Status) if row.suspended == Some(true) => {
+                Text(crate::i18n::text("已挂起"))
+            }
+            (Self::Process(row, _), Status) if row.efficient == Some(true) => {
+                Text(crate::i18n::text("效率模式"))
+            }
+            (Self::Process(row, false), Status) if row.id.pid == 0 || row.id.started != 0 => {
+                Text(crate::i18n::text("正在运行"))
+            }
             (Self::Process(row, _), Owner) => optional(row.owner.as_deref(), Text),
             (Self::Process(row, _), Cpu) => optional(row.cpu, Value::Percent),
             (Self::Process(row, _), CpuTime) => optional(row.cpu_time, CpuTicks),
@@ -447,11 +527,19 @@ impl<'a> Record<'a> {
             }
             (Self::Process(row, _), SharedCommit) => optional(row.details.shared_commit, Bytes),
             (Self::Process(row, _), Dep) => optional(row.details.dep, |v| {
-                Text(if v { "已启用" } else { "已禁用" })
+                Text(if v {
+                    crate::i18n::text("已启用")
+                } else {
+                    crate::i18n::text("已禁用")
+                })
             }),
-            (Self::Process(row, _), InJob) => {
-                optional(row.details.in_job, |v| Text(if v { "是" } else { "否" }))
-            }
+            (Self::Process(row, _), InJob) => optional(row.details.in_job, |v| {
+                Text(if v {
+                    crate::i18n::text("是")
+                } else {
+                    crate::i18n::text("否")
+                })
+            }),
             (Self::Process(row, _), Commit) => optional(row.commit, Bytes),
             (Self::Process(row, _), Priority) => {
                 optional(row.priority.and_then(crate::actions::priority_name), Text)
@@ -463,12 +551,35 @@ impl<'a> Record<'a> {
             (Self::Process(row, _), Architecture) => optional(row.architecture, Text),
             (Self::Process(row, _), Disk) => optional(row.disk, Value::Transfer),
             (Self::Process(row, _), Network) => optional(row.network, Value::Network),
+            (Self::Process(row, _), Npu) => optional(row.npu, Value::Percent),
+            (Self::Process(row, _), NpuEngine) => optional(row.npu_engine.as_deref(), Text),
             (Self::Process(row, _), Gpu) => optional(row.gpu, Value::Percent),
             (Self::Process(row, _), GpuEngine) => optional(row.gpu_engine.as_deref(), Text),
 
             (Self::Process(row, _), Command) => optional(row.details.command.as_deref(), Text),
             (Self::Process(row, _), Protection) => optional(row.details.protection, Text),
+            (Self::Process(row, _), ShadowStack) => optional(row.details.shadow_stack, |v| {
+                Text(if v {
+                    crate::i18n::text("已启用")
+                } else {
+                    crate::i18n::text("已禁用")
+                })
+            }),
+            (Self::Process(row, _), PackageName) => optional(row.details.package.as_deref(), Text),
+            (Self::Process(row, _), TotalGpuMemory) => optional(
+                row.details
+                    .dedicated_gpu
+                    .zip(row.details.shared_gpu)
+                    .and_then(|(a, b)| a.checked_add(b)),
+                Bytes,
+            ),
             (Self::Process(row, _), DpiAwareness) => optional(row.details.dpi_awareness, Text),
+            (Self::Process(row, _), CpuUtility) => {
+                optional(row.details.cpu_utility, Value::Percent)
+            }
+            (Self::Process(row, _), OsContext) => optional(row.details.os_context, Text),
+            (Self::Process(row, _), DedicatedNpu) => optional(row.details.dedicated_npu, Bytes),
+            (Self::Process(row, _), SharedNpu) => optional(row.details.shared_npu, Bytes),
             (Self::Process(row, _), DedicatedGpu) => optional(row.details.dedicated_gpu, Bytes),
             (Self::Process(row, _), SharedGpu) => optional(row.details.shared_gpu, Bytes),
             (Self::Process(row, _), Description) => {
@@ -512,11 +623,19 @@ impl<'a> Record<'a> {
                 optional(row.details.user_objects.map(u64::from), Integer)
             }
             (Self::Process(row, _), Elevated) => optional(row.details.elevated, |value| {
-                Text(if value { "是" } else { "否" })
+                Text(if value {
+                    crate::i18n::text("是")
+                } else {
+                    crate::i18n::text("否")
+                })
             }),
             (Self::Process(row, _), Virtualization) => {
                 optional(row.details.virtualization, |value| {
-                    Text(if value { "已启用" } else { "已禁用" })
+                    Text(if value {
+                        crate::i18n::text("已启用")
+                    } else {
+                        crate::i18n::text("已禁用")
+                    })
                 })
             }
 
@@ -531,8 +650,8 @@ impl<'a> Record<'a> {
 
     pub(super) fn target(self) -> Target {
         match self {
-            Self::History(row) => Target::History(row.key.clone(), row.local()),
-            Self::Startup(row) => Target::Startup(row.clone()),
+            Self::History(row, _) => Target::History(row.key.clone(), row.local()),
+            Self::Startup(row, _) => Target::Startup(row.clone()),
             Self::User(row) => Target::User(row.clone()),
             Self::Process(row, _) => Target::Process(Box::new(row.clone())),
             Self::Service(row) => Target::Service(row.clone()),
@@ -552,10 +671,10 @@ pub(in crate::ui) enum Target {
 impl Target {
     pub(super) fn matches(&self, record: Record<'_>) -> bool {
         match (self, record) {
-            (Self::History(key, local), Record::History(row)) => {
+            (Self::History(key, local), Record::History(row, _)) => {
                 *key == row.key && *local == row.local()
             }
-            (Self::Startup(before), Record::Startup(after)) => before.same_item(after),
+            (Self::Startup(before), Record::Startup(after, _)) => before.same_item(after),
             (Self::User(before), Record::User(after)) => before.same_session(after),
             (Self::Process(before), Record::Process(after, _)) => before.id == after.id,
             (Self::Service(before), Record::Service(after)) => {
@@ -571,6 +690,12 @@ pub(super) enum Value<'a> {
     Text(&'a str),
     Integer(u64),
     CpuTicks(u64),
+    HistoryTime(u64),
+    HistoryBytes(u64),
+    StartupCpu(u64),
+    StartupDisk(u64),
+    Impact(Option<u8>),
+    FileTime(u64),
     Bytes(u64),
     SignedBytes(i64),
     Transfer(u64),
@@ -583,12 +708,21 @@ impl Value<'_> {
     pub(super) fn order(self, other: Self, descending: bool) -> Ordering {
         use Value::*;
         let result = match (self, other) {
+            (Impact(None), Impact(None)) => return Ordering::Equal,
+            (Impact(None), Impact(_)) => return Ordering::Greater,
+            (Impact(_), Impact(None)) => return Ordering::Less,
+            (Impact(Some(a)), Impact(Some(b))) => a.cmp(&b),
             (Missing, Missing) => return Ordering::Equal,
             (Missing, _) => return Ordering::Greater,
             (_, Missing) => return Ordering::Less,
             (Text(left), Text(right)) => text_order(left, right),
             (Integer(left), Integer(right))
             | (CpuTicks(left), CpuTicks(right))
+            | (HistoryTime(left), HistoryTime(right))
+            | (HistoryBytes(left), HistoryBytes(right))
+            | (StartupCpu(left), StartupCpu(right))
+            | (StartupDisk(left), StartupDisk(right))
+            | (FileTime(left), FileTime(right))
             | (Bytes(left), Bytes(right))
             | (Transfer(left), Transfer(right))
             | (Network(left), Network(right)) => left.cmp(&right),
@@ -623,6 +757,42 @@ impl fmt::Display for Value<'_> {
         match *self {
             Self::Text(text) => out.write_str(text),
             Self::Integer(value) => write!(out, "{value}"),
+            Self::Impact(level) => out.write_str(startup::impact::level_title(level)),
+            Self::StartupCpu(0) => out.write_str(crate::i18n::text("0 毫秒")),
+            Self::StartupCpu(us) => crate::local_write!(
+                out,
+                "{} 毫秒",
+                "{} 毫秒",
+                "{} ms",
+                startup_number((us as f64 / 1000.0).max(1.0), 0)
+            ),
+            Self::StartupDisk(0) => out.write_str("0 MB"),
+            Self::StartupDisk(bytes) => write!(
+                out,
+                "{} MB",
+                startup_number((bytes as f64 / 1_048_576.0).max(0.1), 1)
+            ),
+            Self::FileTime(ticks) => {
+                out.write_str(&super::local_filetime(ticks).unwrap_or_else(|| "—".into()))
+            }
+            Self::HistoryTime(ticks) => {
+                let seconds = if ticks == 0 {
+                    0
+                } else {
+                    (ticks / 10_000_000).max(1)
+                };
+                write!(
+                    out,
+                    "{}:{:02}:{:02}",
+                    seconds / 3600,
+                    seconds / 60 % 60,
+                    seconds % 60
+                )
+            }
+            Self::HistoryBytes(0) => out.write_str("0 MB"),
+            Self::HistoryBytes(bytes) => {
+                write!(out, "{:.1} MB", (bytes as f64 / 1_048_576.0).max(0.1))
+            }
             Self::CpuTicks(value) => {
                 let seconds = value / 10_000_000;
                 write!(
@@ -646,5 +816,52 @@ impl fmt::Display for Value<'_> {
             Self::Percent(value) => Percent(value).fmt(out),
             Self::Missing => out.write_str("—"),
         }
+    }
+}
+
+// Task Manager formats to one decimal first, then applies the user's Windows
+// number format with zero fractional digits for CPU or one for positive disk I/O.
+fn startup_number(value: f64, digits: u32) -> String {
+    use std::ptr::null;
+    use windows_sys::Win32::Globalization::{
+        GetLocaleInfoEx, GetNumberFormatEx, LOCALE_SDECIMAL, LOCALE_SGROUPING, LOCALE_STHOUSAND,
+        NUMBERFMTW,
+    };
+    let locale_info = |field| {
+        let mut buf = [0u16; 16];
+        unsafe { GetLocaleInfoEx(null(), field, buf.as_mut_ptr(), buf.len() as i32) };
+        buf
+    };
+    let mut decimal = locale_info(LOCALE_SDECIMAL);
+    let mut thousands = locale_info(LOCALE_STHOUSAND);
+    let grouping = crate::win::from_wide(&locale_info(LOCALE_SGROUPING));
+    let format = NUMBERFMTW {
+        NumDigits: digits,
+        LeadingZero: 1,
+        Grouping: grouping
+            .split(';')
+            .next()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0),
+        lpDecimalSep: decimal.as_mut_ptr(),
+        lpThousandSep: thousands.as_mut_ptr(),
+        NegativeOrder: 1,
+    };
+    let input = crate::win::wide(&format!("{value:.1}"));
+    let mut output = [0; 96];
+    let len = unsafe {
+        GetNumberFormatEx(
+            null(),
+            0,
+            input.as_ptr(),
+            &format,
+            output.as_mut_ptr(),
+            output.len() as i32,
+        )
+    };
+    if len > 0 {
+        crate::win::from_wide(&output)
+    } else {
+        format!("{value:.prec$}", prec = digits as usize)
     }
 }

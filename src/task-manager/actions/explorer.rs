@@ -28,7 +28,9 @@ fn checked(code: u32) -> io::Result<()> {
 
 fn prepare(id: ProcessId) -> io::Result<Session> {
     if id.pid == 0 || id.pid != desktop_shell_pid() {
-        return Err(io::Error::other("所选进程不是当前桌面的资源管理器"));
+        return Err(io::Error::other(crate::i18n::text(
+            "所选进程不是当前桌面的资源管理器",
+        )));
     }
     let path = image_path(id)?;
     let expected = win::known_folder(&FOLDERID_Windows)
@@ -38,7 +40,9 @@ fn prepare(id: ProcessId) -> io::Result<Session> {
         .to_string_lossy()
         .eq_ignore_ascii_case(&expected.to_string_lossy())
     {
-        return Err(io::Error::other("无法验证 Windows 资源管理器的路径"));
+        return Err(io::Error::other(crate::i18n::text(
+            "无法验证 Windows 资源管理器的路径",
+        )));
     }
     let target = RM_UNIQUE_PROCESS {
         dwProcessId: id.pid,
@@ -63,7 +67,9 @@ fn prepare(id: ProcessId) -> io::Result<Session> {
         || win::ticks(info.Process.ProcessStartTime) != id.started
         || desktop_shell_pid() != id.pid
     {
-        return Err(io::Error::other("Windows 未确认此资源管理器可单独重新启动"));
+        return Err(io::Error::other(crate::i18n::text(
+            "Windows 未确认此资源管理器可单独重新启动",
+        )));
     }
     Ok(session)
 }

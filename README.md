@@ -2,22 +2,22 @@
 
 面向 Windows 11 的原生任务管理器，使用 Rust 和 Win32 实现。提供进程、性能、应用历史记录、启动应用、用户、详细信息、服务和设置八个页面。完整功能、权限说明及验证范围见 [使用说明](docs/task-manager.md)。
 
-应用采用后台采样和 Win32 虚拟列表，性能图表保留最近约 60 秒的数据。界面支持搜索、排序、应用进程分组、深浅色主题、磨砂背景和通知区域图标。刷新速度可选择 0.5 秒、1 秒、4 秒或暂停；实际采样间隔也受系统负载影响。
+应用采用后台采样和 Win32 虚拟列表。高、正常、低刷新档分别每 0.5、1、4 秒采样，性能图显示最近 30 秒、60 秒或 4 分钟，也可暂停刷新。搜索词可跨页面保留，按住 Ctrl 可暂时固定进程列表，方便选中正在变动的行。
 
 ## 功能概览
 
 | 页面 | 主要功能 |
 | --- | --- |
-| 进程 | 可展开的应用进程组，CPU、内存、磁盘、网络及 GPU 用量，效率模式、结束任务、应用切换和资源管理器重启。 |
-| 性能 | CPU、内存、磁盘、网络、GPU/NPU 曲线；CPU 逻辑处理器视图、多引擎图表及可读取的设备和驱动信息。 |
-| 应用历史记录 | 读取 Windows SRUM 历史，或查看本程序采样期间累计的本地 CPU 和网络用量。 |
-| 启动应用 | 查看和启用/禁用桌面及打包启动项，读取启动诊断中的 CPU、磁盘用量和启动影响。 |
-| 用户 | 按登录会话汇总资源用量，展开查看进程，并按 Windows 权限提供会话连接、断开、注销和消息操作。 |
-| 详细信息 | 43 个附加可选列，进程树、优先级、处理器组关联性、等待链分析和内存转储。 |
+| 进程 | 17 个可选显示字段，可展开 Edge 标签页、扩展和服务宿主。支持效率模式、结束任务和重启资源管理器，可将指定的应用窗口移到前面、最小化或最大化。 |
+| 性能 | CPU 逻辑处理器及多 NUMA 节点图表、压缩内存、磁盘、Wi-Fi 网络名称与信号强度，以及可逐图选择引擎的 GPU/NPU 曲线。 |
+| 应用历史记录 | 查看 Windows SRUM 或本地采样历史，切换已安装应用和所有进程的系统历史，从记录打开应用。 |
+| 启动应用 | 启用或禁用桌面和打包启动项，查看当前运行状态、CPU 和磁盘用量以及启动影响。 |
+| 用户 | 按会话查看资源和进程，切换短名称和完整账户名，切换账户、连接、断开、注销、发送消息或打开 Windows 用户账户管理。 |
+| 详细信息 | 共 59 列，含 CPU 实用工具、操作系统上下文、专用与共享 NPU 内存。支持优先级、关联性、等待链、已注册的即时调试器和进程转储。System 的实时内核转储支持中途取消。 |
 | 服务 | 查看状态、PID、描述和服务宿主组，按服务支持的控制项启动、停止、重启、暂停或继续。 |
-| 设置 | 保存起始页、刷新速度、主题、始终置顶和最小化行为，并提供系统任务管理器入口替代开关。 |
+| 设置 | 保存或重置个人设置和列选择，配置系统任务管理器入口和实时内核转储，从「提供反馈」打开 Windows 反馈中心。通知区域图标显示实时 CPU 负载，悬停可查看内存、磁盘和网络。 |
 
-应用名称和图标通过 Windows Shell、应用注册信息及文件资源读取；无法读取的指标显示为 `—`。
+应用名称和图标取自 Windows Shell、应用注册信息及文件资源。启动应用缺少测量时，CPU 和磁盘列按原版显示 `0 毫秒` 和 `0 MB`，等级显示「未计量」或「无」。
 
 ## 仓库范围
 
@@ -51,7 +51,7 @@ cargo build --release --locked
 
 程序默认使用普通权限，受限操作按需请求 Windows UAC 授权。
 
-首次打开后，可从侧栏切换页面。进程页可按应用名称、进程名或 PID 搜索，其他列表页按各自支持的字段搜索；单击列表列头可排序。性能页选择设备查看曲线，右键图表可切换相应视图或复制数据。在设置中调整刷新速度和主题。
+首次打开后，可从侧栏切换页面。进程页可按应用名称、进程名或 PID 搜索，单击列表列头可排序。性能页选择设备查看曲线，按 Ctrl+C 复制当前设备数据。在设置中调整刷新速度和主题。界面启动时跟随 Windows 显示语言，提供简体中文、繁体中文和英文。其他语言优先使用系统任务管理器资源，自定义文字回退到英文。
 
 构建时会嵌入仓库中的应用图标和清单，无需手动复制资源。需要在 Windows 11 上重新生成图标时运行：
 
@@ -81,8 +81,8 @@ powershell -NoProfile -File assets/restore-task-manager.ps1
 
 ## 历史记录和本地数据
 
-- 系统应用历史默认读取当前用户最近 30 天的 SRUM 记录；实际保留范围和更新延迟取决于 Windows。CPU 时间按基准频率换算，是估值。
-- 本地采集历史保存到 `%LOCALAPPDATA%\RustTaskManager\app-history-v1.tsv`，最多 768 条，与系统历史分别显示。删除按钮只清空本地记录。
+- 系统应用历史从原版保存的最近一次重置时间开始，首次使用时参考 Windows 安装时间，最多回看 30 天。CPU 时间按应用汇总前台与后台周期，再使用 Windows 报告的最大处理器 MHz 换算到秒。[实机核对记录](docs/task-manager.md#应用历史记录-1)
+- 系统历史页的「删除使用历史记录」更新原版和 Rust 版共用的统计起点。可选的本地模式单独保存 Rust 运行期间采集的最多 768 条记录，「清除本地历史」只重置本地模式。
 - 主题、刷新速度、起始页及可选列等设置按 Windows 用户保存。启动诊断授权结果只缓存在本次会话中。
 - 开发探测输出位于 `output/`，构建产物位于 `target/`，均不纳入 Git。
 
@@ -100,6 +100,25 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked live_system_history -- --ignored --nocapture
 cargo test --locked live_process_classification -- --ignored --nocapture
 cargo test --locked live_gpu_telemetry -- --ignored --nocapture
+cargo test --locked live_process_utility -- --ignored --nocapture
+cargo test --locked live_debugger_provider -- --ignored --nocapture
+cargo test --locked live_performance_inventory -- --ignored --nocapture
+cargo test --locked live_compressed_memory -- --ignored --nocapture
+cargo test --locked live_io_headers -- --ignored --nocapture
+cargo test --locked live_startup_inventory -- --ignored --nocapture
+```
+
+独立 Edge 配置和已安装的 Windows 计算器可用于验证应用操作。
+
+```powershell
+cargo test --locked live_edge_process_tree -- --ignored --nocapture
+cargo test --locked live_history_activation -- --ignored --nocapture
+```
+
+在具备相应硬件、系统服务和应用的 Windows 机器上，可以依次运行全部可选集成检查。
+
+```powershell
+cargo test --locked -- --ignored --test-threads=1
 ```
 
 覆盖率工具安装及报告：
@@ -114,29 +133,38 @@ cargo llvm-cov --locked --summary-only
 
 ```powershell
 python tests/task-manager/probe.py --seconds 60
+python tests/task-manager/probe_authorization.py
+python tests/task-manager/probe_io_parity.py --native-pid <original-taskmgr-pid>
+python tests/task-manager/probe_io_parity.py --rust-only
+python tests/task-manager/probe_disk_percent.py
+python tests/task-manager/compare_native.py
+python tests/task-manager/probe.py --phased --seconds 360 --report output/task-manager/verification/memory-phases.json
 python tests/task-manager/probe_replacement.py
 ```
 
-需要用户确认 Windows UAC 的只读授权返回前台检查：
+只读启动诊断的前台检查。仅当诊断文件拒绝普通读取时，才需要用户确认 Windows UAC。
 
 ```powershell
 python tests/task-manager/probe_foreground.py
 ```
 
-可单独检查启动诊断读取链路；权限不足时会请求 UAC，命令只报告记录数量或错误阶段：
+第一条命令报告启动诊断的记录数量及逐项测量是否可用。第二条导出各启动项的状态、等级和用量。只有诊断文件拒绝普通读取时才会请求 UAC。
 
 ```powershell
 .\target\release\rust-task-manager.exe --check-startup-diagnostics | Out-String
+.\target\release\rust-task-manager.exe --check-startup-impact | Out-String
 ```
+
+`probe_disk_percent.py` 在两个临时文件上以相同频率分别执行 4 KiB 和 256 KiB 写入，然后交换请求大小并停止写入。脚本读取 Release 进程页的磁盘百分比，需显示磁盘列并使用正常或高刷新速度。`probe_io_parity.py --native-pid <原版进程号> --disk-only` 仅对照两个窗口的磁盘列，并按时间戳配对读数。[本机双窗口实测结果](docs/task-manager.md#进程磁盘百分比)
 
 ## 已知限制
 
 本项目以 Windows 11 任务管理器的功能对齐为目标，当前版本尚未完成全部行为与界面的逐项对照。
 
-- SRUM 查询和部分进程数据依赖 Windows 私有接口，兼容性受系统版本及架构影响；系统历史清除、日期范围和 CPU 时间校准尚未完全对齐原版。
+- 系统应用历史的 SRUM 接口和原版统计起点格式已在本机 Windows 11 x64 核对。其他 Windows 构建以及跨账户运行时的行为仍待实机验证。
 - GPU/NPU 引擎、温度、磁盘及网络的可读指标由硬件、驱动和权限决定。缺失数据保留未知，不用零值代替。
-- 浏览器标签页、特殊宿主和多应用包的识别仍有限制；启动影响等级及实际数值还需要与原版逐项核对。
-- 打包启动任务控制依赖 Windows 注册表实现。真实跨用户操作、多处理器组和跨权限操作尚未在所有环境中验证。
+- 本机 19 项启动应用的状态、影响、CPU、磁盘、名称和发布者均已与同次开机的原版窗口记录核对。原版在该次开机没有给出低、中、高等级，这些等级及非零用量用固定样本验证。[启动影响核对记录](docs/task-manager.md#启动影响)
+- 打包启动任务优先读取 Windows 的有效状态，系统接口缺失时回退到清单和注册表。特殊宿主、多应用包、跨用户操作和多处理器组仍有待验证的场景。
 
 具体差距、实机测量条件和验证记录见 [完整使用说明](docs/task-manager.md)。文档中引用的 `output/` 报告和截图是开发环境生成的本地文件，未随仓库发布。
 

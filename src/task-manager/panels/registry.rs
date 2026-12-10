@@ -39,6 +39,11 @@ impl Key {
         Ok(Self(key))
     }
 
+    pub(super) fn remove_value(&self, name: &str) -> io::Result<()> {
+        let code = unsafe { RegDeleteValueW(self.0, wide(name).as_ptr()) };
+        if code == 2 { Ok(()) } else { result(code) }
+    }
+
     pub(super) fn read(
         &self,
         name: &str,

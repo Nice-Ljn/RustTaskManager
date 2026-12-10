@@ -149,31 +149,33 @@ impl Registration {
     }
     fn change(&self, enabled: bool, command: &str) -> io::Result<()> {
         if enabled && self.filtered()? {
-            return Err(io::Error::other(
+            return Err(io::Error::other(crate::i18n::text(
                 "系统任务管理器已有其他过滤规则，未修改现有设置",
-            ));
+            )));
         }
         let current = self.text("Debugger")?;
         if let Some(value) = &current
             && !self.owned(value)?
         {
-            return Err(io::Error::other(
+            return Err(io::Error::other(crate::i18n::text(
                 "系统任务管理器入口已由其他程序接管，未覆盖现有设置",
-            ));
+            )));
         }
         if enabled {
             if current.as_deref() == Some(command) {
                 return Ok(());
             }
             if current.is_some() {
-                return Err(io::Error::other(
+                return Err(io::Error::other(crate::i18n::text(
                     "另一份 Rust 任务管理器已接管系统入口，请先关闭接管再启用",
-                ));
+                )));
             }
             self.write(OWNER, command)?;
             self.write("Debugger", command)?;
             if self.text("Debugger")?.as_deref() != Some(command) {
-                return Err(io::Error::other("系统入口设置已被其他程序更改"));
+                return Err(io::Error::other(crate::i18n::text(
+                    "系统入口设置已被其他程序更改",
+                )));
             }
         } else if current.is_some() {
             self.remove("Debugger")?;
@@ -192,13 +194,13 @@ fn command(executable: &Path) -> io::Result<String> {
             .file_name()
             .is_some_and(|n| n.eq_ignore_ascii_case("taskmgr.exe"))
     {
-        return Err(io::Error::other(
+        return Err(io::Error::other(crate::i18n::text(
             "接管程序必须使用独立 EXE 的绝对路径，不能命名为 Taskmgr.exe",
-        ));
+        )));
     }
-    let path = executable
-        .to_str()
-        .ok_or_else(|| io::Error::other("程序路径包含无效字符，无法接管系统入口"))?;
+    let path = executable.to_str().ok_or_else(|| {
+        io::Error::other(crate::i18n::text("程序路径包含无效字符，无法接管系统入口"))
+    })?;
     Ok(format!("\"{path}\" {ENTRY}"))
 }
 
@@ -221,9 +223,9 @@ pub fn change(enabled: bool) -> io::Result<()> {
     let command = if enabled {
         let executable = std::env::current_exe()?;
         if !executable.is_file() {
-            return Err(io::Error::other(
+            return Err(io::Error::other(crate::i18n::text(
                 "当前程序文件已移动或删除，无法接管系统入口",
-            ));
+            )));
         }
         command(&executable)?
     } else {
@@ -247,7 +249,9 @@ pub fn change(enabled: bool) -> io::Result<()> {
             false
         };
         if !removable {
-            return Err(io::Error::other("系统入口已有其他接管设置，未修改现有配置"));
+            return Err(io::Error::other(crate::i18n::text(
+                "系统入口已有其他接管设置，未修改现有配置",
+            )));
         }
     }
     if !super::elevation::is_elevated()? {
@@ -276,7 +280,7 @@ pub fn entry_mode(args: &[OsString]) -> io::Result<bool> {
     }
     let target = args
         .get(1)
-        .ok_or_else(|| io::Error::other("系统任务管理器入口缺少原程序路径"))?;
+        .ok_or_else(|| io::Error::other(crate::i18n::text("系统任务管理器入口缺少原程序路径")))?;
     let name = target.to_string_lossy();
     let name = name
         .strip_prefix(r"\\?\")
@@ -288,7 +292,9 @@ pub fn entry_mode(args: &[OsString]) -> io::Result<bool> {
             .iter()
             .any(|p| p.as_os_str().eq_ignore_ascii_case(name))
     {
-        return Err(io::Error::other("系统任务管理器入口的原程序路径无效"));
+        return Err(io::Error::other(crate::i18n::text(
+            "系统任务管理器入口的原程序路径无效",
+        )));
     }
     Ok(true)
 }

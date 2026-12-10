@@ -12,7 +12,9 @@ pub(in crate::ui) const HEADER_HEIGHT: i32 = 44;
 
 pub(super) fn column_format(column: Column) -> i32 {
     match column {
-        Column::Name => LVCFMT_LEFT,
+        Column::Name | Column::Command | Column::Publisher | Column::ImageName | Column::Kind => {
+            LVCFMT_LEFT
+        }
         Column::Status | Column::Engine => LVCFMT_CENTER,
         _ => LVCFMT_RIGHT,
     }
@@ -55,8 +57,29 @@ unsafe extern "system" fn list_proc(
 ) -> LRESULT {
     unsafe {
         match message {
+            WM_CONTEXTMENU if wparam == header => {
+                if let Some(app) = app(GetParent(window)) {
+                    let (mut x, mut y) = super::super::coordinates(lparam);
+                    if (x, y) == (-1, -1) {
+                        let mut r = RECT::default();
+                        GetWindowRect(header as HWND, &mut r);
+                        (x, y) = (r.left + 8, r.bottom);
+                    }
+                    super::choose_columns(app, x, y);
+                }
+                return 0;
+            }
             WM_NOTIFY if lparam != 0 => {
                 let notice = &*(lparam as *const NMHDR);
+                if notice.code == NM_RCLICK
+                    && notice.hwndFrom as usize == header
+                    && let Some(app) = app(GetParent(window))
+                {
+                    let mut pt = POINT::default();
+                    GetCursorPos(&mut pt);
+                    super::choose_columns(app, pt.x, pt.y);
+                    return 1;
+                }
                 if notice.code == NM_CUSTOMDRAW
                     && notice.hwndFrom as usize == header
                     && let Some(app) = app(GetParent(window))
@@ -111,14 +134,14 @@ fn draw_columns(app: &App, item: &NMCUSTOMDRAW) -> LRESULT {
             CDRF_NOTIFYITEMDRAW as LRESULT
         }
         CDDS_ITEMPREPAINT => {
-            let Some(&column) = Column::ALL.get(item.dwItemSpec) else {
-                return CDRF_DODEFAULT as LRESULT;
-            };
             let Ok(state) = app.state.try_borrow() else {
                 return CDRF_DODEFAULT as LRESULT;
             };
+            let Some(&column) = state.processes.columns.get(item.dwItemSpec) else {
+                return CDRF_DODEFAULT as LRESULT;
+            };
             let sort = state.processes.sort;
-            let usage = state.processes.header_usage[item.dwItemSpec];
+            let usage = state.processes.header_usage[column as usize];
             let sorted = sort.column == column;
             let s = |value| scale(value, app.dpi());
             let rect = item.rc;
@@ -256,7 +279,7 @@ pub(super) fn draw_rows(app: &App, info: &NMLVCUSTOMDRAW) -> LRESULT {
             rect.left = client.left;
             rect.right = client.right;
             let expanded = !state.processes.collapsed[group as usize];
-            let collapsible = state.processes.search.is_empty();
+            let collapsible = state.search.trim().is_empty();
             draw_group(
                 app,
                 info.nmcd.hdc,
@@ -290,8 +313,15 @@ pub(super) fn draw_rows(app: &App, info: &NMLVCUSTOMDRAW) -> LRESULT {
                     && let Ok(mut icons) = app.icons.try_borrow_mut()
                 {
                     icons.draw(app, process, info, matches!(row, Some(Row::Child(_))));
-                    super::super::icons::status::draw(app, process, info, Column::Status as usize);
-                    if matches!(row, Some(Row::Application(_))) {
+                    if let Some(index) = state
+                        .processes
+                        .columns
+                        .iter()
+                        .position(|c| *c == Column::Status)
+                    {
+                        super::super::icons::status::draw(app, process, info, index);
+                    }
+                    if matches!(row, Some(Row::Application(_))) || !process.services.is_empty() {
                         let mut label = RECT {
                             left: LVIR_LABEL as i32,
                             ..Default::default()
@@ -303,7 +333,7 @@ pub(super) fn draw_rows(app: &App, info: &NMLVCUSTOMDRAW) -> LRESULT {
                             (&mut label as *mut RECT) as LPARAM,
                         ) != 0
                         {
-                            let expanded = !state.processes.search.is_empty()
+                            let expanded = !state.search.trim().is_empty()
                                 || state.processes.applications.expanded.contains(&process.id);
                             let palette = app.palette.get();
                             let color = if palette.high_contrast

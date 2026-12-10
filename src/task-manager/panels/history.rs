@@ -31,8 +31,20 @@ pub struct Entry {
     pub sent: Option<u64>,
     pub metered: Option<u64>,
     pub unmetered: Option<u64>,
+    pub tile_bytes: Option<u64>,
+    // The system accounts for a notification host's total and received bytes independently.
+    pub(super) system_network_total: Option<u64>,
+    pub(super) system_kind: Option<SystemAppKind>,
     pub cpu_available: bool,
     pub(super) local: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum SystemAppKind {
+    #[default]
+    Other,
+    Packaged,
+    Edge,
 }
 
 impl Entry {
@@ -40,10 +52,20 @@ impl Entry {
         self.local
     }
 
+    pub fn visible_without_desktop_processes(&self) -> bool {
+        match self.system_kind {
+            None | Some(SystemAppKind::Packaged) => true,
+            Some(SystemAppKind::Other) => false,
+            Some(SystemAppKind::Edge) => self.cpu != 0 || self.network().is_some_and(|n| n != 0),
+        }
+    }
+
     pub fn network(&self) -> Option<u64> {
-        self.received
-            .zip(self.sent)
-            .map(|(received, sent)| received.saturating_add(sent))
+        self.system_network_total.or_else(|| {
+            self.received
+                .zip(self.sent)
+                .map(|(received, sent)| received.saturating_add(sent))
+        })
     }
 }
 
@@ -133,6 +155,9 @@ impl Records {
                     local,
                     metered: None,
                     unmetered: None,
+                    tile_bytes: None,
+                    system_network_total: None,
+                    system_kind: None,
                     cpu_available: true,
                 },
             );
@@ -296,6 +321,9 @@ impl History {
                 local,
                 metered: None,
                 unmetered: None,
+                tile_bytes: None,
+                system_network_total: None,
+                system_kind: None,
                 cpu_available: true,
             }),
             _ => return,
@@ -396,7 +424,10 @@ fn unix_seconds() -> u64 {
 }
 
 fn invalid() -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, "应用历史记录格式无效")
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        crate::i18n::text("应用历史记录格式无效"),
+    )
 }
 
 fn code(error: &io::Error) -> i32 {

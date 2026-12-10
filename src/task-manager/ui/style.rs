@@ -412,10 +412,17 @@ fn button(app: &App, item: &DRAWITEMSTRUCT) {
             RUN => Glyph::NewWindow,
             END => match app.state.borrow().page {
                 Page::History => Glyph::Delete,
-                Page::Processes if window_text(item.hwndItem) == "重新启动" => Glyph::Restart,
+                Page::Processes if window_text(item.hwndItem) == crate::i18n::text("重新启动") => {
+                    Glyph::Restart
+                }
                 Page::Processes | Page::Details => Glyph::Blocked,
                 Page::Startup | Page::Services => match window_text(item.hwndItem).as_str() {
-                    "禁用" | "停止服务" => Glyph::Blocked,
+                    caption
+                        if [crate::i18n::text("禁用"), crate::i18n::text("停止服务")]
+                            .contains(&caption) =>
+                    {
+                        Glyph::Blocked
+                    }
                     _ => Glyph::Play,
                 },
                 _ => Glyph::Disconnect,

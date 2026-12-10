@@ -3,6 +3,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 mod applications;
+pub mod power;
 pub use applications::Applications;
 
 #[cfg(test)]
@@ -11,6 +12,7 @@ mod tests;
 
 const MIB: u64 = 1024 * 1024;
 pub const HISTORY_LENGTH: usize = 64;
+#[cfg(test)]
 pub const HISTORY_SPAN: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -60,9 +62,9 @@ impl Group {
 
     pub fn title(self) -> &'static str {
         match self {
-            Self::App => "应用",
-            Self::Background => "后台进程",
-            Self::System => "Windows 进程",
+            Self::App => crate::i18n::text("应用"),
+            Self::Background => crate::i18n::text("后台进程"),
+            Self::System => crate::i18n::text("Windows 进程"),
         }
     }
 }
@@ -73,15 +75,24 @@ pub struct Process {
     pub name: Arc<str>,
     pub display_name: Option<Arc<str>>,
     pub publisher: Option<Arc<str>>,
+    pub command: Option<Arc<str>>,
+    pub image: Option<Arc<str>>,
+    pub services: Arc<[crate::panels::services::HostedService]>,
+    pub npu: Option<f64>,
+    pub npu_engine: Option<Arc<str>>,
+    pub power: Option<f64>,
+    pub power_trend: Option<f64>,
     pub desktop_shell: bool,
     pub group: Group,
     pub window: isize,
+    pub windows: Vec<(isize, String)>,
     pub hung: bool,
     pub efficient: Option<bool>,
     pub suspended: Option<bool>,
     pub cpu: Option<f64>,
     pub memory: Option<u64>,
     pub disk: Option<u64>,
+    pub disk_activity: Option<f64>,
     pub network: Option<u64>,
     pub gpu: Option<f64>,
     pub gpu_engine: Option<Arc<str>>,
@@ -108,6 +119,8 @@ impl Process {
 /// Additional process properties collected on the Details page.
 #[derive(Clone, Default)]
 pub struct ProcessDetails {
+    pub package: Option<Arc<str>>,
+    pub shadow_stack: Option<bool>,
     pub command: Option<Arc<str>>,
     pub path: Option<Arc<str>>,
     pub description: Option<Arc<str>>,
@@ -133,6 +146,10 @@ pub struct ProcessDetails {
     pub virtualization: Option<bool>,
     pub protection: Option<&'static str>,
     pub dpi_awareness: Option<&'static str>,
+    pub cpu_utility: Option<f64>,
+    pub os_context: Option<&'static str>,
+    pub dedicated_npu: Option<u64>,
+    pub shared_npu: Option<u64>,
     pub dedicated_gpu: Option<u64>,
     pub shared_gpu: Option<u64>,
 }
@@ -158,10 +175,18 @@ pub enum Column {
     Network,
     Gpu,
     Engine,
+    Kind,
+    Publisher,
+    ImageName,
+    Command,
+    Power,
+    PowerTrend,
+    Npu,
+    NpuEngine,
 }
 
 impl Column {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 17] = [
         Self::Name,
         Self::Pid,
         Self::Status,
@@ -171,19 +196,35 @@ impl Column {
         Self::Network,
         Self::Gpu,
         Self::Engine,
+        Self::Kind,
+        Self::Publisher,
+        Self::ImageName,
+        Self::Command,
+        Self::Power,
+        Self::PowerTrend,
+        Self::Npu,
+        Self::NpuEngine,
     ];
 
     pub fn title(self) -> &'static str {
         match self {
-            Self::Name => "名称",
+            Self::Name => crate::i18n::text("名称"),
             Self::Pid => "PID",
-            Self::Status => "状态",
+            Self::Status => crate::i18n::text("状态"),
             Self::Cpu => "CPU",
-            Self::Memory => "内存",
-            Self::Disk => "磁盘",
-            Self::Network => "网络",
+            Self::Memory => crate::i18n::text("内存"),
+            Self::Disk => crate::i18n::text("磁盘"),
+            Self::Network => crate::i18n::text("网络"),
             Self::Gpu => "GPU",
-            Self::Engine => "GPU 引擎",
+            Self::Engine => crate::i18n::text("GPU 引擎"),
+            Self::Kind => crate::i18n::text("类型"),
+            Self::Publisher => crate::i18n::text("发布者"),
+            Self::ImageName => crate::i18n::text("进程名称"),
+            Self::Command => crate::i18n::text("命令行"),
+            Self::Power => crate::i18n::text("电源使用情况（估算）"),
+            Self::PowerTrend => crate::i18n::text("电源使用情况趋势（估算）"),
+            Self::Npu => "NPU",
+            Self::NpuEngine => crate::i18n::text("NPU 引擎"),
         }
     }
 
@@ -195,7 +236,10 @@ impl Column {
             Self::Gpu => 83,
             Self::Status => 84,
             Self::Memory | Self::Disk | Self::Network => 102,
-            Self::Engine => 128,
+            Self::Engine | Self::NpuEngine | Self::Kind => 128,
+            Self::Publisher | Self::ImageName | Self::Power | Self::PowerTrend => 170,
+            Self::Command => 340,
+            Self::Npu => 83,
         }
     }
 }
@@ -204,6 +248,7 @@ impl Column {
 pub struct Sort {
     pub column: Column,
     pub descending: bool,
+    pub disk_percent: bool,
 }
 
 impl Default for Sort {
@@ -211,6 +256,7 @@ impl Default for Sort {
         Self {
             column: Column::Name,
             descending: false,
+            disk_percent: false,
         }
     }
 }
@@ -221,7 +267,17 @@ impl Sort {
             self.descending = !self.descending;
         } else {
             self.column = column;
-            self.descending = !matches!(column, Column::Name | Column::Pid | Column::Engine);
+            self.descending = !matches!(
+                column,
+                Column::Name
+                    | Column::Pid
+                    | Column::Engine
+                    | Column::NpuEngine
+                    | Column::Kind
+                    | Column::ImageName
+                    | Column::Publisher
+                    | Column::Command
+            );
         }
     }
 
@@ -236,9 +292,43 @@ impl Sort {
             Column::Status => (left.hung, left.efficient).cmp(&(right.hung, right.efficient)),
             Column::Cpu => return self.metric(left.cpu, right.cpu, left.id, right.id),
             Column::Memory => return self.metric(left.memory, right.memory, left.id, right.id),
+            Column::Disk if self.disk_percent => {
+                return self.metric(left.disk_activity, right.disk_activity, left.id, right.id);
+            }
             Column::Disk => return self.metric(left.disk, right.disk, left.id, right.id),
             Column::Network => return self.metric(left.network, right.network, left.id, right.id),
             Column::Gpu => return self.metric(left.gpu, right.gpu, left.id, right.id),
+            Column::Kind => left.group.cmp(&right.group),
+            Column::ImageName => left.name.cmp(&right.name),
+            Column::Publisher => {
+                return self.metric(
+                    left.publisher.as_deref(),
+                    right.publisher.as_deref(),
+                    left.id,
+                    right.id,
+                );
+            }
+            Column::Command => {
+                return self.metric(
+                    left.command.as_deref(),
+                    right.command.as_deref(),
+                    left.id,
+                    right.id,
+                );
+            }
+            Column::Power => return self.metric(left.power, right.power, left.id, right.id),
+            Column::PowerTrend => {
+                return self.metric(left.power_trend, right.power_trend, left.id, right.id);
+            }
+            Column::Npu => return self.metric(left.npu, right.npu, left.id, right.id),
+            Column::NpuEngine => {
+                return self.metric(
+                    left.npu_engine.as_deref(),
+                    right.npu_engine.as_deref(),
+                    left.id,
+                    right.id,
+                );
+            }
             Column::Engine => {
                 return self.metric(
                     left.gpu_engine.as_deref(),
@@ -285,6 +375,8 @@ pub enum Row {
     Process(usize),
     Application(usize),
     Child(usize),
+    Service(usize, usize),
+    BrowserTask(usize, usize),
 }
 
 #[cfg(test)]
@@ -360,6 +452,7 @@ pub enum Pressure {
 
 #[derive(Clone, Copy, Default)]
 pub struct Memory {
+    pub compressed: Option<u64>,
     pub total: u64,
     pub available: u64,
     pub committed: u64,
@@ -486,6 +579,16 @@ pub struct NetworkInfo {
     pub physical_address: Arc<str>,
 }
 
+#[derive(Clone, Debug)]
+pub struct NetworkTotals {
+    pub bytes: [u64; 2],
+    pub unicast: [u64; 2],
+    pub non_unicast: [u64; 2],
+    pub discarded: [u64; 2],
+    pub errors: [u64; 2],
+    pub mtu: u32,
+}
+
 #[derive(Clone, Copy, Default)]
 pub struct CpuTopology {
     pub sockets: u32,
@@ -519,6 +622,8 @@ pub struct Device {
     pub disk: Option<Arc<DiskInfo>>,
     pub response_ms: Option<f64>,
     pub network: Option<Arc<NetworkInfo>>,
+    pub network_totals: Option<Arc<NetworkTotals>>,
+    pub wifi: Option<(Arc<str>, u32)>,
     pub engines: Vec<(Arc<str>, f64)>,
     pub accelerator: Option<Arc<AcceleratorInfo>>,
 }
@@ -538,6 +643,8 @@ impl Device {
             disk: None,
             response_ms: None,
             network: None,
+            network_totals: None,
+            wifi: None,
             engines: Vec::new(),
             accelerator: None,
         }
@@ -567,14 +674,19 @@ impl Default for History {
 }
 
 impl History {
+    #[cfg(test)]
     pub fn push(&mut self, time: Instant, value: f64) {
+        self.push_at(time, value, Duration::from_secs(1));
+    }
+
+    pub fn push_at(&mut self, time: Instant, value: f64, interval: Duration) {
         if !value.is_finite() || value < 0.0 {
             return;
         }
         let point = Some(Point { time, value });
         if self
             .bucket
-            .is_some_and(|bucket| time.saturating_duration_since(bucket) < Duration::from_secs(1))
+            .is_some_and(|bucket| time.saturating_duration_since(bucket) < interval)
         {
             let last = (self.next + self.points.len() - 1) % self.points.len();
             self.points[last] = point;
@@ -585,11 +697,16 @@ impl History {
         self.next = (self.next + 1) % self.points.len();
     }
 
+    #[cfg(test)]
     pub fn recent(&self, now: Instant) -> impl Iterator<Item = Point> + '_ {
+        self.within(now, HISTORY_SPAN)
+    }
+
+    pub fn within(&self, now: Instant, span: Duration) -> impl Iterator<Item = Point> + '_ {
         self.points[self.next..]
             .iter()
             .chain(&self.points[..self.next])
             .filter_map(|point| *point)
-            .filter(move |point| now.saturating_duration_since(point.time) <= HISTORY_SPAN)
+            .filter(move |point| now.saturating_duration_since(point.time) <= span)
     }
 }

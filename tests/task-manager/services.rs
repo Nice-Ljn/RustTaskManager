@@ -17,10 +17,14 @@ fn service_host_group_uses_windows_argument_quoting() {
 
 #[test]
 fn service_host_labels_follow_active_services_and_reject_reused_pids() {
+    let service = |s: &str| HostedService {
+        name: s.into(),
+        display: s.into(),
+    };
     let names = HostNames {
         entries: HashMap::from([
-            (10, vec!["Local Service".into()]),
-            (20, vec!["A".into(), "B".into()]),
+            (10, Arc::from([service("Local Service")])),
+            (20, Arc::from([service("A"), service("B")])),
         ]),
         captured: 100,
         ..Default::default()

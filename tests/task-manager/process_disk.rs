@@ -10,6 +10,98 @@ use windows_sys::Win32::Storage::FileSystem::{
 use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
 
 #[test]
+fn disk_activity_uses_bytes_and_accounts_for_system_io_once() {
+    let mut history = ActivityHistory::default();
+    let weights = [Some(100), Some(300), Some(0), None];
+    let sample = history
+        .record(
+            Some(50.0),
+            &weights,
+            Some(ActivitySource::ProcessCounters { system_extra: 100 }),
+        )
+        .unwrap();
+    let read = |pid, bytes| sample.percent(&mut ProcessShares::default(), pid, bytes);
+    assert_eq!(read(12, weights[0]), Some(10.0));
+    assert_eq!(read(34, weights[1]), Some(30.0));
+    assert_eq!(read(4, weights[2]), Some(10.0));
+    assert_eq!(read(4, None), None);
+    assert_eq!(read(8, weights[2]), Some(0.0));
+}
+
+#[test]
+fn disk_activity_multiplies_independent_six_sample_means() {
+    let mut history = ActivityHistory::default();
+    let mut shares = ProcessShares::default();
+    let source = || Some(ActivitySource::ProcessCounters { system_extra: 0 });
+    let mut sample = |busy, read, others| {
+        history
+            .record(Some(busy), &[Some(read), Some(others)], source())
+            .unwrap()
+            .percent(&mut shares, 17, Some(read))
+            .unwrap()
+    };
+    assert_eq!(sample(20.0, 100, 0), 20.0);
+    // The other process moves ten times as many bytes during the second interval.
+    // Each refresh has equal weight, irrespective of its amount of traffic.
+    assert_eq!(sample(80.0, 0, 1000), 25.0);
+    for _ in 0..4 {
+        sample(50.0, 0, 0);
+    }
+    assert!((sample(80.0, 0, 1000)).abs() < 1e-12);
+}
+
+#[test]
+fn disk_activity_handles_missing_samples_resets_and_unattributed_events() {
+    let mut history = ActivityHistory::default();
+    let mut shares = ProcessShares::default();
+    let source = || Some(ActivitySource::ProcessCounters { system_extra: 0 });
+    let filled = history.record(Some(90.0), &[Some(10)], source()).unwrap();
+    assert_eq!(filled.percent(&mut shares, 2, Some(10)), Some(90.0));
+    for busy in [None, Some(f64::NAN), Some(105.0)] {
+        assert!(history.record(busy, &[Some(10)], source()).is_none());
+    }
+    assert!(history.record(Some(50.0), &[None], source()).is_none());
+    assert!(history.record(Some(50.0), &[Some(10)], None).is_none());
+    let baseline = history.record(Some(75.0), &[Some(20)], source()).unwrap();
+    assert_eq!(baseline.percent(&mut shares, 2, Some(20)), Some(75.0));
+    let traced = history
+        .record(
+            Some(80.0),
+            &[Some(20)],
+            Some(ActivitySource::Trace { all_bytes: 80 }),
+        )
+        .unwrap();
+    assert_eq!(traced.percent(&mut shares, 2, Some(20)), Some(20.0));
+    let idle = history.record(Some(0.0), &[Some(0)], source()).unwrap();
+    assert_eq!(idle.percent(&mut shares, 2, Some(0)), Some(0.0));
+    assert_eq!(idle.percent(&mut shares, 2, None), None);
+}
+
+#[test]
+fn disk_activity_uses_the_native_collection_interval_and_a_valid_baseline() {
+    let before = TransferCounters {
+        bytes_in: 10,
+        bytes_out: 20,
+    };
+    let after = TransferCounters {
+        bytes_in: 20,
+        bytes_out: 50,
+    };
+    for (ms, expected) in [(500, 40), (1000, 40), (1499, 40), (1500, 20), (4000, 10)] {
+        assert_eq!(
+            activity_bytes(before, after, Duration::from_millis(ms)),
+            Some(expected)
+        );
+    }
+    assert_eq!(
+        activity_bytes(TransferCounters::default(), after, Duration::from_secs(1)),
+        Some(0)
+    );
+    assert_eq!(activity_bytes(after, before, Duration::from_secs(1)), None);
+    assert_eq!(activity_bytes(before, after, Duration::ZERO), None);
+}
+
+#[test]
 fn suspension_requires_every_thread_to_wait_for_suspension() {
     let mut entry = vec![0u8; PROCESS_HEADER_BYTES + 2 * THREAD_RECORD_BYTES];
     entry[4..8].copy_from_slice(&2u32.to_le_bytes());
@@ -46,14 +138,48 @@ fn test_record() -> (Vec<u8>, ProcessId) {
     entry[0x50..0x58].copy_from_slice(&u64::from(id.pid).to_le_bytes());
     entry[disk..disk + 8].copy_from_slice(&12_288u64.to_le_bytes());
     entry[disk + 8..disk + 16].copy_from_slice(&24_576u64.to_le_bytes());
+    entry[disk + 16..disk + 24].copy_from_slice(&3u64.to_le_bytes());
+    entry[disk + 24..disk + 32].copy_from_slice(&8u64.to_le_bytes());
+    entry[disk + 32..disk + 40].copy_from_slice(&19u64.to_le_bytes());
     (entry, id)
+}
+
+#[test]
+fn cpu_utility_uses_kernel_and_user_time_and_keeps_turbo_values() {
+    let (mut entry, id) = test_record();
+    entry[0x18..0x20].copy_from_slice(&1_000_000u64.to_le_bytes());
+    entry[0x28..0x30].copy_from_slice(&150u64.to_le_bytes());
+    entry[0x30..0x38].copy_from_slice(&60u64.to_le_bytes());
+    let mut query = DiskQuery::load().unwrap();
+    parse_snapshot(
+        &entry,
+        &mut query.counters,
+        &mut query.suspended,
+        &mut query.cpu_times,
+    )
+    .unwrap();
+    assert_eq!(query.cpu_times[&id], 210);
+    assert!(query.utility(id, Some(125.0), Some(10)).is_none());
+    query.previous_cpu_times.insert(id, 110);
+    query.busy_time = 190;
+    assert_eq!(query.utility(id, Some(125.0), Some(10)), Some(62.5));
+    assert_eq!(query.utility(id, None, Some(10)), None);
+    assert_eq!(query.utility(id, Some(125.0), None), None);
+    query.previous_cpu_times.insert(id, 0);
+    assert_eq!(query.utility(id, Some(125.0), Some(10)), None);
 }
 
 #[test]
 fn process_snapshot_reads_disk_totals_after_the_threads() {
     let (entry, id) = test_record();
     let mut counters = HashMap::new();
-    parse_snapshot(&entry, &mut counters, &mut HashMap::new()).unwrap();
+    parse_snapshot(
+        &entry,
+        &mut counters,
+        &mut HashMap::new(),
+        &mut HashMap::new(),
+    )
+    .unwrap();
     assert_eq!(counters.len(), 1);
     assert_eq!(counters[&id].bytes_in, 12_288);
     assert_eq!(counters[&id].bytes_out, 24_576);
@@ -72,11 +198,25 @@ fn disk_parser_skips_records_without_the_extension() {
         entry.as_ptr() as u64 + (PROCESS_HEADER_BYTES + 2 * THREAD_RECORD_BYTES) as u64;
     entry[0x40..0x48].copy_from_slice(&name_pointer.to_le_bytes());
     let mut counters = HashMap::new();
-    parse_snapshot(&entry, &mut counters, &mut HashMap::new()).unwrap();
+    parse_snapshot(
+        &entry,
+        &mut counters,
+        &mut HashMap::new(),
+        &mut HashMap::new(),
+    )
+    .unwrap();
     assert!(counters.is_empty());
 
     entry[..4].copy_from_slice(&8u32.to_le_bytes());
-    assert!(parse_snapshot(&entry, &mut counters, &mut HashMap::new()).is_none());
+    assert!(
+        parse_snapshot(
+            &entry,
+            &mut counters,
+            &mut HashMap::new(),
+            &mut HashMap::new()
+        )
+        .is_none()
+    );
 }
 
 #[test]

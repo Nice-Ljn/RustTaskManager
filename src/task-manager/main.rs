@@ -5,7 +5,15 @@ mod actions;
 #[cfg(windows)]
 mod counters;
 #[cfg(windows)]
+mod i18n;
+#[cfg(windows)]
 mod io_trace;
+#[cfg(all(not(windows), test))]
+mod i18n {
+    pub fn text(source: &str) -> &str {
+        source
+    }
+}
 #[cfg(any(windows, test))]
 mod model;
 #[cfg(windows)]
@@ -23,6 +31,11 @@ mod win;
 
 #[cfg(windows)]
 fn main() {
+    if let Some(code) =
+        actions::verification::check_mode(&std::env::args_os().skip(1).collect::<Vec<_>>())
+    {
+        std::process::exit(code);
+    }
     if let Some(code) =
         actions::privileged::helper_mode(&std::env::args_os().skip(1).collect::<Vec<_>>())
     {

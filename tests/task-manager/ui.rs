@@ -3,20 +3,15 @@ use crate::model::Group;
 use std::time::{Duration, Instant};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{IsWindowEnabled, VK_DOWN, VK_RETURN, VK_UP};
 
-struct Window(HWND);
+pub(super) struct Window(pub(super) HWND);
 
-struct SavedPreferences {
-    preferences: Preferences,
-    columns: u64,
-}
+struct TestPreferences;
 
-impl Drop for SavedPreferences {
+impl Drop for TestPreferences {
     fn drop(&mut self) {
-        self.preferences
-            .save()
-            .expect("restore the user's preferences");
-        crate::panels::preferences::save_detail_columns(self.columns)
-            .expect("restore the user's column selection");
+        use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RegDeleteKeyW};
+        let path = win::wide(crate::panels::preferences::settings_path());
+        unsafe { RegDeleteKeyW(HKEY_CURRENT_USER, path.as_ptr()) };
     }
 }
 
@@ -26,7 +21,7 @@ impl Drop for Window {
     }
 }
 
-fn wait_for(timeout: Duration, mut ready: impl FnMut() -> bool) {
+pub(super) fn wait_for(timeout: Duration, mut ready: impl FnMut() -> bool) {
     let deadline = Instant::now() + timeout;
     let mut message = MSG::default();
     while Instant::now() < deadline {
@@ -43,10 +38,8 @@ fn wait_for(timeout: Duration, mut ready: impl FnMut() -> bool) {
 
 #[test]
 fn windows_update_filter_sort_and_switch_pages_using_live_samples() {
-    let _preferences = SavedPreferences {
-        preferences: Preferences::load(),
-        columns: crate::panels::preferences::load_detail_columns(),
-    };
+    let _preferences = TestPreferences;
+    crate::panels::preferences::reset().unwrap();
     let app = Box::new(App::new(
         unsafe { GetModuleHandleW(null()) },
         Preferences::default(),
@@ -87,6 +80,68 @@ fn windows_update_filter_sort_and_switch_pages_using_live_samples() {
         send(c.list, LVM_GETITEMCOUNT, 0, 0) > 1 && app.state.borrow().snapshot.memory.total > 0
     });
     let first = app.state.borrow().snapshot.time;
+    {
+        // Two real child windows within a hidden parent let us verify z-order
+        // and show states without maximizing a window on the user's desktop.
+        let create = |parent, style| {
+            Window(unsafe {
+                CreateWindowExW(
+                    0,
+                    w!("STATIC"),
+                    w!("Test"),
+                    style,
+                    0,
+                    0,
+                    120,
+                    80,
+                    parent,
+                    null_mut(),
+                    app.instance,
+                    null(),
+                )
+            })
+        };
+        let container = create(null_mut(), WS_POPUP);
+        let first = create(
+            container.0,
+            WS_CHILD | WS_VISIBLE | WS_MINIMIZEBOX | WS_MAXIMIZEBOX,
+        );
+        let second = create(
+            container.0,
+            WS_CHILD | WS_VISIBLE | WS_MINIMIZEBOX | WS_MAXIMIZEBOX,
+        );
+        assert!(!first.0.is_null() && !second.0.is_null());
+        let id = app
+            .state
+            .borrow()
+            .snapshot
+            .processes
+            .iter()
+            .find(|p| p.id.pid == std::process::id())
+            .unwrap()
+            .id;
+        for (hwnd, action) in [
+            (first.0, actions::WindowAction::Front),
+            (second.0, actions::WindowAction::Front),
+        ] {
+            actions::window_action(id, hwnd, action).unwrap();
+            assert_eq!(unsafe { GetTopWindow(container.0) }, hwnd);
+        }
+        actions::window_action(id, first.0, actions::WindowAction::Minimize).unwrap();
+        wait_for(Duration::from_secs(2), || unsafe { IsIconic(first.0) } != 0);
+        assert_eq!(unsafe { IsIconic(second.0) }, 0);
+        actions::window_action(id, first.0, actions::WindowAction::Maximize).unwrap();
+        wait_for(Duration::from_secs(2), || unsafe { IsZoomed(first.0) } != 0);
+        assert_eq!(unsafe { IsZoomed(second.0) }, 0);
+        assert!(
+            actions::window_action(
+                ProcessId { started: 0, ..id },
+                second.0,
+                actions::WindowAction::Minimize
+            )
+            .is_err()
+        );
+    }
     app.command(REFRESH, 0);
     wait_for(Duration::from_secs(20), || {
         app.state.borrow().snapshot.time != first
@@ -97,6 +152,16 @@ fn windows_update_filter_sort_and_switch_pages_using_live_samples() {
     assert_ne!(unsafe { GetClientRect(header, &mut bounds) }, 0);
     assert_eq!(bounds.bottom, scale(processes::HEADER_HEIGHT, app.dpi()));
 
+    assert_eq!(send(header, HDM_GETITEMCOUNT, 0, 0), 9);
+    app.command(435, 0); // NPU, through the header menu command.
+    assert_eq!(send(header, HDM_GETITEMCOUNT, 0, 0), 10);
+    assert!(
+        processes::View::default()
+            .columns
+            .contains(&crate::model::Column::Npu)
+    );
+    app.command(435, 0);
+    assert_eq!(send(header, HDM_GETITEMCOUNT, 0, 0), 9);
     let item_count = send(c.list, LVM_GETITEMCOUNT, 0, 0);
     let group_selection = LVITEMW {
         state: LVIS_SELECTED | LVIS_FOCUSED,
@@ -160,6 +225,45 @@ fn windows_update_filter_sort_and_switch_pages_using_live_samples() {
     );
     assert_eq!(send(c.list, LVM_GETITEMCOUNT, 0, 0), item_count);
 
+    let host = app
+        .state
+        .borrow()
+        .snapshot
+        .processes
+        .iter()
+        .find(|p| !p.services.is_empty())
+        .cloned();
+    if let Some(host) = host {
+        win::set_text(c.search, &host.id.pid.to_string());
+        let name = host.services[0].display.as_ref();
+        let name_at = |index: usize| {
+            let mut text = [0u16; 512];
+            let mut item = LVITEMW {
+                iSubItem: 0,
+                pszText: text.as_mut_ptr(),
+                cchTextMax: text.len() as i32,
+                ..Default::default()
+            };
+            send(
+                c.list,
+                LVM_GETITEMTEXTW,
+                index,
+                &mut item as *mut _ as LPARAM,
+            );
+            win::from_wide(&text).trim().to_owned()
+        };
+        let service = (0..send(c.list, LVM_GETITEMCOUNT, 0, 0) as usize)
+            .find(|&i| name_at(i) == name)
+            .unwrap();
+        processes::select(c.list, service, true);
+        let before = app.state.borrow().snapshot.time;
+        app.command(REFRESH, 0);
+        wait_for(Duration::from_secs(20), || {
+            app.state.borrow().snapshot.time != before
+        });
+        assert_eq!(name_at(processes::selected_index(c.list).unwrap()), name);
+        win::set_text(c.search, "");
+    }
     let shell = actions::desktop_shell_pid();
     if shell != 0 {
         win::set_text(c.search, &shell.to_string());
@@ -274,6 +378,7 @@ fn windows_update_filter_sort_and_switch_pages_using_live_samples() {
         c.devices as LPARAM,
     );
     let memory = win::window_text(c.details);
+    assert!(memory.contains("已压缩"));
     assert!(memory.contains("已提交") && memory.contains("提交上限"));
     assert_eq!(
         win::window_text(c.device_title).lines().next(),
@@ -426,23 +531,70 @@ fn windows_update_filter_sort_and_switch_pages_using_live_samples() {
         assert_eq!(visible(c.search), page.searchable());
     };
     go_to(Page::History);
+    assert_eq!(win::window_text(c.search), "不存在的进程校验");
+    win::set_text(c.search, "");
+    // The old process list must pick up a search edit made on another page
+    // even if no new sample can arrive.
+    app.set_list_frozen(true);
+    let own_pid = std::process::id().to_string();
+    win::set_text(c.search, &own_pid);
+    go_to(Page::Processes);
+    assert_eq!(win::window_text(c.search), own_pid);
+    assert!(send(c.list, LVM_GETITEMCOUNT, 0, 0) <= 3);
+    win::set_text(c.search, "");
+    let frozen_time = app.state.borrow().snapshot.time;
+    app.set_list_frozen(true);
+    app.command(REFRESH, 0);
+    wait_for(Duration::from_secs(10), || {
+        app.pending_list.borrow().is_some()
+    });
+    assert_eq!(app.state.borrow().snapshot.time, frozen_time);
+    app.set_list_frozen(false);
+    assert_ne!(app.state.borrow().snapshot.time, frozen_time);
+    assert!(app.pending_list.borrow().is_none());
+    go_to(Page::History);
     wait_for(Duration::from_secs(20), || {
         app.state.borrow().snapshot.panel.matches(Page::History)
     });
     assert!(win::window_text(c.status).contains("当前用户"));
     assert!(win::window_text(c.status).contains("Windows 系统历史"));
     assert!(visible(c.end));
-    assert_eq!(
-        unsafe { IsWindowEnabled(c.end) },
-        0,
-        "system history cannot be cleared as local data"
-    );
+    let can_reset = matches!(&app.state.borrow().snapshot.panel, crate::panels::PanelData::History(h) if h.error.is_none() && !h.entries.is_empty());
+    assert_eq!(unsafe { IsWindowEnabled(c.end) }, i32::from(can_reset));
+    let (filtered, all) = {
+        let state = app.state.borrow();
+        let crate::panels::PanelData::History(h) = &state.snapshot.panel else {
+            unreachable!()
+        };
+        (
+            h.entries
+                .iter()
+                .filter(|r| r.visible_without_desktop_processes())
+                .count(),
+            h.entries.len(),
+        )
+    };
+    assert_eq!(send(c.table, LVM_GETITEMCOUNT, 0, 0) as usize, filtered);
+    app.command(169, 0);
+    assert_eq!(send(c.table, LVM_GETITEMCOUNT, 0, 0) as usize, all);
+    assert!(!app.state.borrow().preferences.all_history);
+    win::set_text(c.search, "不存在的历史项校验");
+    app.command(169, 0);
+    assert_eq!(send(c.table, LVM_GETITEMCOUNT, 0, 0), 0);
+    win::set_text(c.search, "");
+    assert_eq!(send(c.table, LVM_GETITEMCOUNT, 0, 0) as usize, filtered);
     app.command(165, 0);
     wait_for(
         Duration::from_secs(20),
         || matches!(&app.state.borrow().snapshot.panel, crate::panels::PanelData::History(h) if h.mode != crate::panels::history::Mode::System),
     );
     assert!(app.state.borrow().preferences.local_history);
+    let local_count = send(c.table, LVM_GETITEMCOUNT, 0, 0);
+    app.command(169, 0);
+    assert!(!app.state.borrow().preferences.history_all_processes);
+    app.change_preferences(|p| p.history_all_processes = true);
+    assert_eq!(send(c.table, LVM_GETITEMCOUNT, 0, 0), local_count);
+    app.change_preferences(|p| p.history_all_processes = false);
     app.command(165, 0);
     wait_for(
         Duration::from_secs(20),
@@ -459,6 +611,16 @@ fn windows_update_filter_sort_and_switch_pages_using_live_samples() {
         app.state.borrow().snapshot.panel.matches(Page::Users)
     });
     assert!(win::window_text(c.status).contains("用户会话"));
+    app.change_preferences(|p| p.rate = Rate::Paused);
+    let before = app.state.borrow().snapshot.time;
+    app.change_preferences(|p| p.full_account_name = true);
+    wait_for(Duration::from_secs(20), || {
+        app.state.borrow().snapshot.time != before
+    });
+    app.change_preferences(|p| {
+        p.full_account_name = false;
+        p.rate = Rate::Normal;
+    });
     if send(c.table, LVM_GETITEMCOUNT, 0, 0) > 0 {
         processes::select(c.table, 0, false);
         let count = send(c.table, LVM_GETITEMCOUNT, 0, 0);
@@ -488,6 +650,17 @@ fn windows_update_filter_sort_and_switch_pages_using_live_samples() {
         tables::selected_process(&app)
             .is_some_and(|row| row.owner.is_some() && row.handles.is_some())
     });
+    let idle = app
+        .state
+        .borrow()
+        .snapshot
+        .processes
+        .iter()
+        .find(|p| p.id.pid == 0)
+        .cloned()
+        .unwrap();
+    assert_eq!(&*idle.name, "System Idle Process");
+    assert!(idle.thread_count > 0);
     let details = tables::selected_process(&app).unwrap();
     assert_eq!(details.id.pid, std::process::id());
     assert!(
@@ -506,12 +679,41 @@ fn windows_update_filter_sort_and_switch_pages_using_live_samples() {
     assert_eq!(before.abs_diff(after), 1);
     app.command(212, 0);
     assert_eq!(send(detail_header, HDM_GETITEMCOUNT, 0, 0), before);
+    for (command, expected) in [
+        (248, "CPU 实用工具"),
+        (249, "操作系统上下文"),
+        (250, "专用 NPU 内存"),
+        (251, "共享 NPU 内存"),
+    ] {
+        app.command(command, 0);
+        assert_eq!(send(detail_header, HDM_GETITEMCOUNT, 0, 0), before + 1);
+        let mut text = [0u16; 128];
+        let mut column = LVCOLUMNW {
+            mask: LVCF_TEXT,
+            pszText: text.as_mut_ptr(),
+            cchTextMax: text.len() as i32,
+            ..Default::default()
+        };
+        assert_ne!(
+            send(
+                c.table,
+                LVM_GETCOLUMNW,
+                before as usize,
+                &mut column as *mut _ as LPARAM
+            ),
+            0
+        );
+        assert_eq!(win::from_wide(&text), expected);
+        app.command(command, 0);
+    }
     assert!(
         details.thread_count > 0 && details.priority.is_some() && details.architecture.is_some()
     );
     assert!(visible(c.end));
 
     go_to(Page::Services);
+    assert_eq!(win::window_text(c.search), std::process::id().to_string());
+    win::set_text(c.search, "");
     wait_for(Duration::from_secs(20), || {
         send(c.table, LVM_GETITEMCOUNT, 0, 0) > 0
     });
@@ -519,6 +721,61 @@ fn windows_update_filter_sort_and_switch_pages_using_live_samples() {
     assert_eq!(send(c.table, LVM_GETITEMCOUNT, 0, 0), 0);
 
     go_to(Page::Settings);
+    let reset = unsafe { GetDlgItem(window.0, 313) };
+    assert!(visible(reset));
+    let control = |id| unsafe { GetDlgItem(window.0, id) };
+    assert_eq!(
+        unsafe { IsWindowEnabled(control(i32::from(settings::FEEDBACK))) } != 0,
+        crate::win::identity::package_installed("Microsoft.WindowsFeedbackHub_8wekyb3d8bbwe"),
+    );
+    assert!(c.settings.access_key(&app, b'U', true));
+    assert!(c.settings.access_key(&app, b'L', false));
+    assert_eq!(app.state.borrow().preferences.rate, Rate::Low);
+    assert!(c.settings.access_key(&app, b'U', true));
+    assert!(c.settings.access_key(&app, b'N', false));
+    assert_eq!(app.state.borrow().preferences.rate, Rate::Normal);
+    let click = |id| {
+        send(control(id), BM_CLICK, 0, 0);
+    };
+    let checked = |id| send(control(id), BM_GETCHECK, 0, 0) == BST_CHECKED as isize;
+    for id in 314..=320 {
+        assert!(visible(control(id)));
+        let rect = bounds_of(control(id));
+        assert!(rect.left >= bounds_of(c.navigation).right && rect.right <= bounds_of(reset).right);
+        assert!(rect.bottom < bounds_of(c.status).top);
+    }
+    assert!(bounds_of(control(315)).right < bounds_of(control(316)).left);
+    assert!(bounds_of(control(318)).left > bounds_of(control(317)).left);
+    assert!(checked(316) && !checked(317) && !checked(318) && !checked(319));
+    assert_eq!(unsafe { IsWindowEnabled(control(318)) }, 0);
+    for id in [314, 315, 316, 317, 318, 319] {
+        click(id);
+    }
+    let selected = Preferences::load();
+    assert!(selected.full_account_name && selected.history_all_processes && !selected.all_history);
+    assert_eq!(selected.kernel_dump.bits(), 14);
+    click(317);
+    assert_eq!(unsafe { IsWindowEnabled(control(318)) }, 0);
+    click(317);
+    assert!(checked(318));
+    click(320);
+    assert_eq!(
+        Preferences::load(),
+        Preferences {
+            kernel_dump: Default::default(),
+            ..selected
+        }
+    );
+    assert_eq!(unsafe { IsWindowEnabled(control(318)) }, 0);
+    assert!(checked(316) && !checked(317) && !checked(318) && !checked(319));
+    click(314);
+    click(315);
+    go_to(Page::Details);
+    app.command(384, 0);
+    assert_eq!(app.state.borrow().page, Page::Settings);
+    assert_eq!(unsafe { GetFocus() }, control(316));
+    assert!(bounds_of(unsafe { GetDlgItem(window.0, 300) }).right <= bounds_of(reset).left);
+    send(window.0, app.tray.taskbar_created, 0, 0);
     let replacement = unsafe { GetDlgItem(window.0, 310) };
     assert!(visible(replacement));
     let enabled = crate::actions::replacement::status().unwrap()
@@ -582,7 +839,7 @@ fn windows_update_filter_sort_and_switch_pages_using_live_samples() {
         assert!(app.palette.get().dark);
     }
     go_to(Page::Details);
-    assert_eq!(win::window_text(c.search), std::process::id().to_string());
+    assert_eq!(win::window_text(c.search), "不存在的服务校验");
     wait_for(Duration::from_secs(20), || {
         app.state
             .borrow()
@@ -593,7 +850,7 @@ fn windows_update_filter_sort_and_switch_pages_using_live_samples() {
     });
 
     go_to(Page::Processes);
-    assert_eq!(win::window_text(c.search), "不存在的进程校验");
+    assert_eq!(win::window_text(c.search), "不存在的服务校验");
     assert_eq!(send(c.list, LVM_GETITEMCOUNT, 0, 0), 0);
 
     // Simulate completion outcomes without showing UAC or launching a privileged process.
@@ -620,7 +877,12 @@ fn windows_update_filter_sort_and_switch_pages_using_live_samples() {
     wait_for(Duration::from_secs(20), || {
         app.state.borrow().snapshot.time != before
     });
-    assert!(win::window_text(c.status).contains("解析失败"));
+    assert_eq!(
+        win::window_text(c.status).contains("解析失败"),
+        app.diagnostic_prompt.borrow().access_denied,
+        "keep the helper error only while the local sample is inaccessible"
+    );
+    app.diagnostic_prompt.borrow_mut().access_denied = true;
     let diagnostics = crate::panels::startup::impact::Diagnostics::from_xml("<StartupInfo><Process PID=\"1\"><CommandLine>example.exe</CommandLine></Process></StartupInfo>").unwrap();
     *app.result.lock().unwrap() = Some(Ok(Effect::Diagnostics(diagnostics)));
     app.action_done();
@@ -631,6 +893,57 @@ fn windows_update_filter_sort_and_switch_pages_using_live_samples() {
     );
     assert!(app.diagnostics.borrow().is_some());
     assert!(app.diagnostic_failure.borrow().is_none());
+    let mut readable = Arc::from([]);
+    app.update_startup_diagnostics(&mut readable);
+    assert!(app.diagnostics.borrow().is_none());
+    assert!(!app.diagnostic_prompt.borrow().can_request(true, false));
     assert!(!win::window_text(c.status).contains("解析失败"));
     assert_eq!(app.elevated, actions::elevation::is_elevated().unwrap());
+}
+
+#[test]
+fn windows_use_localized_headings_settings_and_details_columns() {
+    use crate::i18n::{Language, TEST_LANGUAGE};
+    for (lang, title, feedback, search) in [
+        (
+            Language::English,
+            "Rust Task Manager",
+            "Give feedback",
+            "Search by process name or PID",
+        ),
+        (
+            Language::Traditional,
+            "Rust 工作管理員",
+            "提供意見反應",
+            "搜尋處理程序名稱或 PID",
+        ),
+    ] {
+        TEST_LANGUAGE.set(lang);
+        let app = Box::new(App::new(
+            unsafe { GetModuleHandleW(null()) },
+            Preferences::default(),
+        ));
+        let window = Window(create_window(&app).unwrap());
+        assert_eq!(win::window_text(window.0), title);
+        let c = app.controls.get().unwrap();
+        app.switch_page(Page::Processes);
+        let mut cue = [0u16; 128];
+        unsafe {
+            SendMessageW(
+                c.search,
+                EM_GETCUEBANNER,
+                cue.as_mut_ptr() as usize,
+                cue.len() as isize,
+            )
+        };
+        assert_eq!(win::from_wide(&cue), search);
+        app.switch_page(Page::Settings);
+        assert_eq!(
+            win::window_text(unsafe { GetDlgItem(window.0, settings::FEEDBACK as i32) }),
+            feedback
+        );
+        app.switch_page(Page::Details);
+        assert_eq!(win::window_text(c.heading), Page::Details.title());
+    }
+    TEST_LANGUAGE.set(Language::Simplified);
 }

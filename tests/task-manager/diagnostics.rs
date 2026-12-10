@@ -3,13 +3,19 @@ use super::*;
 #[test]
 fn diagnostic_prompt_is_specific_and_does_not_repeat_after_cancel() {
     let mut gate = PromptState::default();
-    assert!(!gate.should_prompt(false, true, false, false));
+    assert!(!gate.can_request(true, false));
     assert!(!gate.should_prompt(true, false, false, false));
-    assert!(!gate.should_prompt(true, true, true, false));
-    assert!(!gate.should_prompt(true, true, false, true));
-    assert!(gate.should_prompt(true, true, false, false));
-    gate.attempted();
+    gate.access_denied = true;
+    assert!(!gate.should_prompt(false, false, false, false));
     assert!(!gate.should_prompt(true, true, false, false));
+    assert!(!gate.should_prompt(true, false, true, false));
+    assert!(!gate.should_prompt(true, false, false, true));
+    assert!(gate.should_prompt(true, false, false, false));
+    gate.attempted();
+    assert!(!gate.should_prompt(true, false, false, false));
+    assert!(gate.can_request(true, false));
+    gate.access_denied = false;
+    assert!(!gate.can_request(true, false));
 }
 
 #[test]
@@ -51,7 +57,7 @@ fn diagnostic_protocol_bounds_data_and_preserves_errors() {
         helper_mode(&[format!("{PREFIX}bad").into(), "extra".into()]),
         Some(1)
     );
-    let error = parse_reply("<StartupInfo><Process/></StartupInfo>")
+    let error = parse_reply(Some("<StartupInfo><Process/></StartupInfo>"))
         .err()
         .unwrap();
     assert!(error.to_string().contains("已读取"));

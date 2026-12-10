@@ -51,7 +51,7 @@ pub(super) fn acquire() -> io::Result<Lock> {
         WAIT_OBJECT_0 | WAIT_ABANDONED => Ok(Lock(handle)),
         WAIT_TIMEOUT => Err(io::Error::new(
             io::ErrorKind::TimedOut,
-            "另一实例正在更改系统入口，请稍后重试",
+            crate::i18n::text("另一实例正在更改系统入口，请稍后重试"),
         )),
         _ => Err(io::Error::last_os_error()),
     }

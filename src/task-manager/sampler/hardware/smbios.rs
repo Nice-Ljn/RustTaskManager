@@ -59,10 +59,13 @@ fn parse(raw: &[u8]) -> Option<MemoryModules> {
             speed = Some(speed.map_or(configured, |old| old.min(configured)));
         }
         if let Some(factor) = device.get(14).and_then(|&value| form_factor(value)) {
-            form = Some(form.map_or(
-                factor,
-                |current| if current == factor { factor } else { "混合" },
-            ));
+            form = Some(form.map_or(factor, |current| {
+                if current == factor {
+                    factor
+                } else {
+                    crate::i18n::text("混合")
+                }
+            }));
         }
     }
     (populated > 0).then_some(MemoryModules {
@@ -108,7 +111,7 @@ fn form_factor(value: u8) -> Option<&'static str> {
     match value {
         0x08 => Some("SIMM"),
         0x09 => Some("DIMM"),
-        0x0B | 0x10 => Some("板载"),
+        0x0B | 0x10 => Some(crate::i18n::text("板载")),
         0x0C => Some("RIMM"),
         0x0D => Some("SODIMM"),
         0x0E => Some("SRIMM"),

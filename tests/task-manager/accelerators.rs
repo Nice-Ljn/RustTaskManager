@@ -44,6 +44,8 @@ fn process_gpu_memory_sums_adapters_without_including_npu_or_unknown_devices() {
     }
     assert_eq!(samples.gpu_memory[0], HashMap::from([(42, 3072)]));
     assert!(samples.gpu_memory[1].is_empty());
+    assert_eq!(samples.npu_memory[0], HashMap::from([(42, 8192)]));
+    assert!(samples.npu_memory[1].is_empty());
     accelerators.process_memory_sample(&mut samples, 1, "pid_42_luid_0x0_0x5_phys_0", 0.0);
     assert_eq!(samples.gpu_memory[1], HashMap::from([(42, 0)]));
 }
@@ -98,6 +100,9 @@ fn counter_samples_cannot_create_devices_or_mix_npu_activity_into_gpu_usage() {
     ] {
         accelerators.engine_sample(devices, &mut samples, name, usage);
     }
+    assert!(samples.npu_supported);
+    let (npu, engine) = &samples.npu_utilization[&47];
+    assert_eq!((*npu, engine.as_ref()), (85.0, "NPU 0 - Compute"));
     assert!(!samples.gpu_supported);
     assert!(samples.gpu_utilization.is_empty());
     assert_eq!(devices[0].value, None);

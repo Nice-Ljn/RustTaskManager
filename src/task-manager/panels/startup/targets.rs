@@ -76,6 +76,77 @@ pub(super) fn package(family: &str, task: &str) -> Option<Target> {
     })
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum TaskKind {
+    FullTrust,
+    Uwp,
+    Unspecified,
+}
+
+pub(super) fn task_kind(family: &str, task: &str) -> Option<TaskKind> {
+    package_manifest(family, |_, _, xml| manifest_kind(xml, task))
+}
+
+fn manifest_kind(xml: &str, task: &str) -> Option<TaskKind> {
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().expand_empty_elements = true;
+    let (mut application, mut extension) = (None, None);
+    let mut found = None;
+    for _ in 0..32768 {
+        match reader.read_event().ok()? {
+            Event::Start(tag) => {
+                let attr = |name: &[u8]| {
+                    tag.try_get_attribute(name).ok().flatten().and_then(|a| {
+                        a.decode_and_unescape_value(reader.decoder())
+                            .ok()
+                            .map(|s| s.into_owned())
+                    })
+                };
+                let kind = |entry: &str| match entry {
+                    "Windows.FullTrustApplication" => TaskKind::FullTrust,
+                    "" => TaskKind::Unspecified,
+                    _ => TaskKind::Uwp,
+                };
+                match tag.local_name().as_ref() {
+                    b"Application" => {
+                        application = Some(
+                            attr(b"EntryPoint")
+                                .as_deref()
+                                .map(kind)
+                                .unwrap_or(TaskKind::Unspecified),
+                        )
+                    }
+                    b"Extension" => {
+                        extension = application
+                            .filter(|_| attr(b"Category").as_deref() == Some("windows.startupTask"))
+                            .map(|parent| {
+                                attr(b"EntryPoint").as_deref().map(kind).unwrap_or(parent)
+                            })
+                    }
+                    b"StartupTask"
+                        if extension.is_some() && attr(b"TaskId").as_deref() == Some(task) =>
+                    {
+                        if found.is_some() {
+                            return None;
+                        }
+                        found = extension;
+                    }
+                    _ => {}
+                }
+            }
+            Event::End(tag) => match tag.local_name().as_ref() {
+                b"Application" => application = None,
+                b"Extension" => extension = None,
+                _ => {}
+            },
+            Event::Eof => return found,
+            Event::DocType(_) => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
 pub(crate) fn package_icon_identity(family: &str, task: &str) -> Option<String> {
     package_manifest(family, |_, _, xml| {
         manifest_labels(xml, task).map(|(id, _)| format!("{family}!{id}"))
@@ -106,6 +177,43 @@ fn task_label(package: &str, value: &str) -> Option<String> {
         format!("ms-resource:///Resources/{key}")
     };
     crate::win::identity::indirect_name(&format!("@{{{package}?{reference}}}"))
+}
+
+pub(super) fn package_publisher(family: &str) -> Option<std::sync::Arc<str>> {
+    package_manifest(family, |_, full_name, xml| {
+        task_label(full_name, &manifest_publisher(xml)?).map(Into::into)
+    })
+}
+
+fn manifest_publisher(xml: &str) -> Option<String> {
+    let mut reader = Reader::from_str(xml);
+    let mut stack = Vec::new();
+    for _ in 0..32768 {
+        match reader.read_event().ok()? {
+            Event::Start(tag) => {
+                if stack.len() == 2
+                    && stack[0] == b"Package"
+                    && stack[1] == b"Properties"
+                    && tag.local_name().as_ref() == b"PublisherDisplayName"
+                {
+                    let text = reader.read_text(tag.name()).ok()?;
+                    return quick_xml::escape::unescape(&text)
+                        .ok()
+                        .map(|s| s.into_owned());
+                }
+                if stack.len() >= 64 {
+                    return None;
+                }
+                stack.push(tag.local_name().as_ref().to_vec());
+            }
+            Event::End(_) => {
+                stack.pop()?;
+            }
+            Event::DocType(_) | Event::Eof => return None,
+            _ => {}
+        }
+    }
+    None
 }
 
 fn package_manifest<T>(

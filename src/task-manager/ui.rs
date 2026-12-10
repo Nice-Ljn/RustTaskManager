@@ -1,3 +1,4 @@
+mod dump_result;
 mod icons;
 mod performance;
 mod processes;
@@ -27,7 +28,7 @@ use windows_sys::Win32::System::SystemServices::{
 use windows_sys::Win32::UI::Controls::*;
 use windows_sys::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForSystem, GetDpiForWindow};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    EnableWindow, GetFocus, SetFocus, VK_ESCAPE, VK_F5,
+    EnableWindow, GetFocus, GetKeyState, SetFocus, VK_CONTROL, VK_ESCAPE, VK_F5, VK_MENU, VK_SHIFT,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use windows_sys::core::{PCWSTR, w};
@@ -57,6 +58,7 @@ const GROUP: u16 = 113;
 const TOPMOST: u16 = 114;
 const STATUS: u16 = 115;
 const SWITCH: u16 = 116;
+const DEBUG: u16 = 386;
 const LOCATION: u16 = 117;
 const PROPERTIES: u16 = 118;
 const ONLINE: u16 = 119;
@@ -182,6 +184,7 @@ impl Layout {
 
 #[derive(Default)]
 struct State {
+    search: String,
     snapshot: Snapshot,
     processes: processes::View,
     performance: performance::View,
@@ -194,7 +197,7 @@ struct State {
 struct App {
     icons: RefCell<icons::Cache>,
     elevated: bool,
-    diagnostics: RefCell<Option<crate::panels::startup::impact::Diagnostics>>,
+    diagnostics: RefCell<Option<crate::panels::startup::impact::DisplayDiagnostics>>,
     diagnostic_failure: RefCell<Option<String>>,
     diagnostic_prompt: RefCell<actions::diagnostics::PromptState>,
     window: Cell<HWND>,
@@ -206,6 +209,10 @@ struct App {
     palette: Cell<Palette>,
     acrylic: Cell<bool>,
     sync_search: Cell<bool>,
+    list_frozen: Cell<bool>,
+    pending_list: RefCell<Option<Snapshot>>,
+    cancel_dump: RefCell<Option<Arc<std::os::windows::io::OwnedHandle>>>,
+    cancelling: Cell<bool>,
     tray: tray::Tray,
     font: Cell<HFONT>,
     small_font: Cell<HFONT>,
@@ -220,12 +227,14 @@ struct App {
 }
 
 enum Effect {
+    HistoryLaunch(actions::HistoryLaunch),
     Diagnostics(crate::panels::startup::impact::Diagnostics),
     DiagnosticFailed(actions::diagnostics::ReadError),
     Updated,
     Efficiency(ProcessId, Option<u32>),
-    Dump(String),
-    Message(String),
+    Dump(std::path::PathBuf),
+    WindowTabs(String),
+    WaitChain(actions::inspection::Report),
     Switched,
     None,
 }
@@ -254,6 +263,10 @@ impl App {
             palette: Cell::new(Palette::new(preferences.theme)),
             acrylic: Cell::new(false),
             sync_search: Cell::new(false),
+            list_frozen: Cell::new(false),
+            pending_list: RefCell::default(),
+            cancel_dump: RefCell::default(),
+            cancelling: Cell::new(false),
             tray: tray::Tray::new(),
             font: Cell::new(null_mut()),
             small_font: Cell::new(null_mut()),
@@ -271,9 +284,21 @@ impl App {
     fn create(&self) -> io::Result<()> {
         let navigation = self.child(w!("LISTBOX"), "", WS_TABSTOP | PICKER, 0, NAVIGATION)?;
         let button = WS_TABSTOP | BS_OWNERDRAW as u32;
-        let end = self.child(w!("BUTTON"), "结束任务", button, 0, END)?;
-        let run = self.child(w!("BUTTON"), "运行新任务", button, 0, RUN)?;
-        let options = self.child(w!("BUTTON"), "更多选项", button, 0, OPTIONS)?;
+        let end = self.child(w!("BUTTON"), crate::i18n::text("结束任务"), button, 0, END)?;
+        let run = self.child(
+            w!("BUTTON"),
+            crate::i18n::text("运行新任务"),
+            button,
+            0,
+            RUN,
+        )?;
+        let options = self.child(
+            w!("BUTTON"),
+            crate::i18n::text("更多选项"),
+            button,
+            0,
+            OPTIONS,
+        )?;
         let search = self.child(
             w!("EDIT"),
             "",
@@ -302,11 +327,23 @@ impl App {
             0,
             DEVICES,
         )?;
-        let graph = self.child(performance::CLASS, "性能图表", WS_TABSTOP, 0, 0)?;
+        let graph = self.child(
+            performance::CLASS,
+            crate::i18n::text("性能图表"),
+            WS_TABSTOP,
+            0,
+            0,
+        )?;
         let details = self.child(w!("STATIC"), "", SS_OWNERDRAW, 0, DETAILS)?;
         let heading = self.child(w!("STATIC"), "", LABEL, 0, 0)?;
         let device_title = self.child(w!("STATIC"), "", SS_OWNERDRAW, 0, DEVICE_HEADING)?;
-        let status = self.child(w!("STATIC"), "正在采集系统数据…", LABEL, 0, STATUS)?;
+        let status = self.child(
+            w!("STATIC"),
+            crate::i18n::text("正在采集系统数据…"),
+            LABEL,
+            0,
+            STATUS,
+        )?;
         let controls = Controls {
             navigation,
             run,
@@ -337,10 +374,10 @@ impl App {
             search,
             EM_SETCUEBANNER,
             1,
-            w!("搜索进程名称或 PID") as LPARAM,
+            crate::win::wide(crate::i18n::text("搜索进程名称或 PID")).as_ptr() as LPARAM,
         );
         style::watch_search_focus(search);
-        processes::initialize(list, self.dpi());
+        processes::initialize(list, self.dpi(), &self.state.borrow().processes.columns);
         tables::initialize(table);
         self.update_fonts();
         let preferences = self.state.borrow().preferences;
@@ -578,7 +615,16 @@ impl App {
         let Some(c) = self.controls.get().copied() else {
             return;
         };
+        if self.state.borrow().page == Page::Processes && page != Page::Processes {
+            processes::leave(self);
+        }
+        self.set_list_frozen(false);
         self.state.borrow_mut().page = page;
+        if page != Page::Startup
+            && let Some(data) = self.diagnostics.borrow_mut().as_mut()
+        {
+            data.leave_page();
+        }
         send(c.navigation, LB_SETCURSEL, page as usize, 0);
         win::set_text(c.heading, page.title());
         show(c.search, page.searchable());
@@ -590,19 +636,14 @@ impl App {
             let (cue, query) = {
                 let state = self.state.borrow();
                 let cue = match page {
-                    Page::Processes | Page::Details => "搜索进程名称或 PID",
-                    Page::History => "搜索应用名称",
-                    Page::Startup => "搜索启动应用",
-                    Page::Users => "搜索用户、会话或进程",
-                    Page::Services => "搜索服务名称、描述或 PID",
+                    Page::Processes | Page::Details => crate::i18n::text("搜索进程名称或 PID"),
+                    Page::History => crate::i18n::text("搜索应用名称"),
+                    Page::Startup => crate::i18n::text("搜索启动应用"),
+                    Page::Users => crate::i18n::text("搜索用户、会话或进程"),
+                    Page::Services => crate::i18n::text("搜索服务名称、描述或 PID"),
                     _ => "",
                 };
-                let query = if page == Page::Processes {
-                    state.processes.search.clone()
-                } else {
-                    state.tables.search[page as usize].clone()
-                };
-                (cue, query)
+                (cue, state.search.clone())
             };
             self.sync_search.set(true);
             win::set_text(c.search, &query);
@@ -610,6 +651,10 @@ impl App {
             send(c.search, EM_SETCUEBANNER, 1, wide(cue).as_ptr() as LPARAM);
         }
         tables::set_page(self, page);
+        if page == Page::Processes {
+            let selected = processes::selection(self).map(|p| p.id);
+            processes::refresh(self, selected, false);
+        }
         if page == Page::Performance {
             performance::refresh(self);
         }
@@ -632,13 +677,46 @@ impl App {
         let Some(sampler) = self.sampler.get() else {
             return;
         };
-        let Some(mut snapshot) = sampler.snapshot() else {
+        let Some(snapshot) = sampler.snapshot() else {
             return;
         };
-        if let crate::panels::PanelData::Startup(entries) = &mut snapshot.panel
-            && let Some(diagnostics) = self.diagnostics.borrow().as_ref()
+        self.tray.update(self.window.get(), &snapshot);
         {
-            diagnostics.apply(Arc::make_mut(entries));
+            let mut state = self.state.borrow_mut();
+            if state.preferences.rate != Rate::Paused {
+                state.performance.graph_rate = state.preferences.rate;
+            }
+            state.performance.record(&snapshot);
+        }
+        if self.list_frozen.get() {
+            if let Some(older) = self.pending_list.replace(Some(snapshot)) {
+                sampler.recycle(older);
+            }
+        } else {
+            self.display_snapshot(sampler, snapshot);
+        }
+    }
+
+    fn set_list_frozen(&self, held: bool) {
+        let page = self.state.borrow().page;
+        let freeze = held
+            && matches!(
+                page,
+                Page::Processes | Page::Details | Page::Users | Page::Services
+            );
+        if self.list_frozen.replace(freeze) && !freeze {
+            let pending = self.pending_list.take();
+            if let (Some(snapshot), Some(sampler)) = (pending, self.sampler.get()) {
+                self.display_snapshot(sampler, snapshot);
+            }
+        }
+    }
+
+    fn display_snapshot(&self, sampler: &Sampler, mut snapshot: Snapshot) {
+        if self.state.borrow().page == Page::Startup
+            && let crate::panels::PanelData::Startup(entries) = &mut snapshot.panel
+        {
+            self.update_startup_diagnostics(entries);
         }
         let selected = processes::selection(self).map(|process| process.id);
         let table_selection = tables::selection(self);
@@ -652,7 +730,6 @@ impl App {
                     .priorities
                     .retain(|id, _| snapshot.processes.iter().any(|process| process.id == *id));
             }
-            state.performance.record(&snapshot);
             std::mem::replace(&mut state.snapshot, snapshot)
         };
         sampler.recycle(old);
@@ -668,33 +745,46 @@ impl App {
         self.maybe_read_diagnostics();
     }
 
+    fn update_startup_diagnostics(&self, entries: &mut Arc<[crate::panels::startup::Entry]>) {
+        let denied = entries.iter().any(|e| e.impact_error == Some(5));
+        self.diagnostic_prompt.borrow_mut().access_denied = denied;
+        if denied {
+            if let Some(data) = self.diagnostics.borrow_mut().as_mut() {
+                data.apply(entries);
+            }
+        } else {
+            self.diagnostics.borrow_mut().take();
+            self.diagnostic_failure.borrow_mut().take();
+        }
+    }
+
     fn maybe_read_diagnostics(&self) {
         let state = self.state.borrow();
-        let denied = matches!(&state.snapshot.panel, crate::panels::PanelData::Startup(entries) if entries.iter().any(|e| e.impact_error == Some(5)));
         let should = self.diagnostic_prompt.borrow().should_prompt(
             state.page == Page::Startup,
-            denied,
+            self.elevated,
             self.job.borrow().is_some(),
             self.diagnostics.borrow().is_some(),
         );
         drop(state);
         // Background refresh must not steal focus or repeatedly prompt. Unit
         // tests exercise the gate independently without displaying UAC.
-        if !cfg!(test)
-            && !self.elevated
-            && should
-            && unsafe { GetForegroundWindow() } == self.window.get()
-        {
+        if !cfg!(test) && should && unsafe { GetForegroundWindow() } == self.window.get() {
             self.read_diagnostics();
         }
     }
 
     fn read_diagnostics(&self) {
-        if self.job.borrow().is_some() {
+        if !self
+            .diagnostic_prompt
+            .borrow()
+            .can_request(self.state.borrow().page == Page::Startup, self.elevated)
+            || self.job.borrow().is_some()
+        {
             return;
         }
         self.diagnostic_prompt.borrow_mut().attempted();
-        if !self.confirm("读取启动影响诊断需要管理员授权。是否允许临时读取？\n\n只授权这次读取，完成后辅助进程自动退出；当前窗口保持原有权限。取消不影响其他功能。") { return; }
+        if !self.confirm(crate::i18n::text("读取启动影响诊断需要管理员授权。是否允许临时读取？\n\n只授权这次读取，完成后辅助进程自动退出；当前窗口保持原有权限。取消不影响其他功能。")) { return; }
         self.run_job(|owner| {
             Ok(match actions::diagnostics::request(owner) {
                 Ok(data) => data.map_or(Effect::None, Effect::Diagnostics),
@@ -708,54 +798,78 @@ impl App {
         let state = self.state.borrow();
         let snapshot = &state.snapshot;
         let mode = match (state.preferences.rate, snapshot.pressure) {
-            (Rate::Paused, _) => String::from("已暂停"),
-            (_, Pressure::Normal) => format!("每 {:.1} 秒刷新", snapshot.interval.as_secs_f64()),
+            (Rate::Paused, _) => String::from(crate::i18n::text("已暂停")),
+            (_, Pressure::Normal) => crate::local_format!(
+                "每 {:.1} 秒刷新",
+                "每 {:.1} 秒重新整理",
+                "Refresh every {:.1} s",
+                snapshot.interval.as_secs_f64()
+            ),
             (_, Pressure::High | Pressure::Critical) => {
-                format!(
+                crate::local_format!(
                     "内存压力升高 · 每 {:.1} 秒刷新",
+                    "記憶體壓力升高 · 每 {:.1} 秒重新整理",
+                    "High memory pressure · Refresh every {:.1} s",
                     snapshot.interval.as_secs_f64()
                 )
             }
         };
         let mut text = if state.page == Page::Settings {
-            String::from("常规设置按用户保存；系统入口接管适用于本机所有用户")
+            String::from(crate::i18n::text(
+                "常规设置按用户保存；系统入口接管适用于本机所有用户",
+            ))
         } else if snapshot.time.is_none() {
-            String::from("正在采集系统数据…")
+            String::from(crate::i18n::text("正在采集系统数据…"))
         } else {
-            format!("{} 个进程   ·   {mode}", snapshot.processes.len())
+            crate::local_format!(
+                "{} 个进程   ·   {mode}",
+                "{} 個處理程序   ·   {mode}",
+                "{} processes   ·   {mode}",
+                snapshot.processes.len()
+            )
         };
         let missing_io = match (
             snapshot.disk_via_process_counters,
             snapshot.network_via_process_counters,
         ) {
             (true, true) => None,
-            (true, false) => Some("进程网络"),
-            (false, true) => Some("进程磁盘"),
-            (false, false) => Some("进程磁盘和网络"),
+            (true, false) => Some(crate::i18n::text("进程网络")),
+            (false, true) => Some(crate::i18n::text("进程磁盘")),
+            (false, false) => Some(crate::i18n::text("进程磁盘和网络")),
         };
         if state.page == Page::Processes
             && let (Some(error), Some(metrics)) = (snapshot.io_error, missing_io)
         {
             use std::fmt::Write;
             if error == 5 {
-                let _ = write!(text, "   ·   {metrics}需要系统跟踪权限");
+                let _ = crate::local_write!(
+                    text,
+                    "   ·   {metrics}需要系统跟踪权限",
+                    "   ·   {metrics}需要系統跟蹤權限",
+                    "   ·   {metrics} requires system tracing permission"
+                );
             } else {
-                let _ = write!(text, "   ·   {metrics}不可用（{error}）");
+                let _ = crate::local_write!(
+                    text,
+                    "   ·   {metrics}不可用（{error}）",
+                    "   ·   {metrics}不可用（{error}）",
+                    "   ·   {metrics} unavailable ({error})"
+                );
             }
         }
         let page = state.page;
         if snapshot.process_error && matches!(page, Page::Processes | Page::Details | Page::Users) {
-            text.push_str("   ·   进程采样失败，将重试");
+            text.push_str(crate::i18n::text("   ·   进程采样失败，将重试"));
         }
         drop(state);
         if page.uses_table() {
             text = tables::status(self);
-            if mode == "已暂停" {
-                text.push_str("   ·   已暂停");
+            if mode == crate::i18n::text("已暂停") {
+                text.push_str(crate::i18n::text("   ·   已暂停"));
             }
         }
         if self.job.borrow().is_some() {
-            text.push_str("   ·   正在处理操作…");
+            text.push_str(crate::i18n::text("   ·   正在处理操作…"));
         }
         win::set_text(c.status, &text);
     }
@@ -766,15 +880,30 @@ impl App {
             c.settings.sync_replacement(self.job.borrow().is_some());
         }
         let page = self.state.borrow().page;
+        if self.cancel_dump.borrow().is_some() {
+            win::set_text(
+                c.end,
+                if self.cancelling.get() {
+                    crate::i18n::text("正在取消转储…")
+                } else {
+                    crate::i18n::text("取消转储")
+                },
+            );
+            show(c.end, true);
+            unsafe {
+                EnableWindow(c.end, i32::from(!self.cancelling.get()));
+            }
+            return;
+        }
         let primary = match page {
             Page::Processes => processes::selection(self)
                 .filter(|process| process.id.started != 0)
                 .map(|p| {
                     (
                         if p.desktop_shell {
-                            "重新启动"
+                            crate::i18n::text("重新启动")
                         } else {
-                            "结束任务"
+                            crate::i18n::text("结束任务")
                         },
                         true,
                     )
@@ -811,7 +940,13 @@ impl App {
         let Some(c) = self.controls.get().copied() else {
             return;
         };
+        if id == END && self.cancel_dump.borrow().is_some() {
+            self.cancel_kernel_dump();
+            self.button_state();
+            return;
+        }
         if settings::command(self, id, notification)
+            || processes::column_command(self, id)
             || tables::toggle_column(self, id)
             || tables::command(self, id)
         {
@@ -832,14 +967,13 @@ impl App {
             OPTIONS => self.options(),
             SEARCH if u32::from(notification) == EN_CHANGE && !self.sync_search.get() => {
                 let page = self.state.borrow().page;
-                let query = win::window_text(c.search).trim().to_owned();
+                let query = win::window_text(c.search);
+                self.state.borrow_mut().search = query;
                 if page == Page::Processes {
                     let selected = processes::selection(self).map(|process| process.id);
-                    self.state.borrow_mut().processes.search = query;
                     processes::refresh(self, selected, true);
                 } else if page.uses_table() {
                     let selected = tables::selection(self);
-                    self.state.borrow_mut().tables.search[page as usize] = query;
                     tables::refresh(self, selected.as_ref(), true);
                 }
             }
@@ -875,6 +1009,7 @@ impl App {
                 unsafe { InvalidateRect(c.list, null(), 0) };
             }
             DISK_PERCENT | NETWORK_PERCENT => {
+                let selected = processes::selection(self).map(|p| p.id);
                 let mut state = self.state.borrow_mut();
                 if id == DISK_PERCENT {
                     state.processes.disk_percent = !state.processes.disk_percent;
@@ -882,7 +1017,7 @@ impl App {
                     state.processes.network_percent = !state.processes.network_percent;
                 }
                 drop(state);
-                unsafe { InvalidateRect(c.list, null(), 0) };
+                processes::refresh(self, selected, false);
             }
             TOPMOST => {
                 self.change_preferences(|preferences| preferences.topmost = !preferences.topmost);
@@ -890,6 +1025,7 @@ impl App {
             GRAPH => {
                 let mut state = self.state.borrow_mut();
                 state.performance.per_cpu = !state.performance.per_cpu;
+                state.performance.numa = false;
                 drop(state);
                 unsafe { InvalidateRect(c.graph, null(), 0) };
             }
@@ -904,8 +1040,8 @@ impl App {
             }
             COPY => performance::copy(self),
             END if self.state.borrow().page != Page::Processes => tables::primary(self),
-            END | RESTART_EXPLORER | EFFICIENCY | SWITCH | LOCATION | PROPERTIES | ONLINE
-            | DUMP => self.process_action(id),
+            END | RESTART_EXPLORER | EFFICIENCY | SWITCH | DEBUG | LOCATION | PROPERTIES
+            | ONLINE | DUMP => self.process_action(id),
             _ => {}
         }
     }
@@ -927,30 +1063,51 @@ impl App {
         let mut rect = RECT::default();
         unsafe { GetWindowRect(c.options, &mut rect) };
         let mut entries = vec![
-            (REFRESH, "立即刷新\tF5", 0),
+            (REFRESH, crate::i18n::text("立即刷新\tF5"), 0),
             (0, "", MF_SEPARATOR),
-            (FAST, "高频刷新（0.5 秒）", checked(rate == Rate::Fast)),
-            (NORMAL, "正常刷新（1 秒）", checked(rate == Rate::Normal)),
-            (LOW, "低频刷新（4 秒）", checked(rate == Rate::Low)),
-            (PAUSE, "暂停刷新", checked(rate == Rate::Paused)),
+            (
+                FAST,
+                crate::i18n::text("高频刷新（0.5 秒）"),
+                checked(rate == Rate::Fast),
+            ),
+            (
+                NORMAL,
+                crate::i18n::text("正常刷新（1 秒）"),
+                checked(rate == Rate::Normal),
+            ),
+            (
+                LOW,
+                crate::i18n::text("低频刷新（4 秒）"),
+                checked(rate == Rate::Low),
+            ),
+            (
+                PAUSE,
+                crate::i18n::text("暂停刷新"),
+                checked(rate == Rate::Paused),
+            ),
             (0, "", MF_SEPARATOR),
-            (TOPMOST, "始终置顶", checked(topmost)),
+            (TOPMOST, crate::i18n::text("始终置顶"), checked(topmost)),
         ];
         if page == Page::Processes {
             entries.extend([
-                (GROUP, "按类型分组", checked(grouped)),
-                (EXPAND_ALL, "全部展开", 0),
-                (COLLAPSE_ALL, "全部折叠", 0),
+                (processes::CHOOSE_COLUMNS, crate::i18n::text("选择列…"), 0),
+                (GROUP, crate::i18n::text("按类型分组(&G)"), checked(grouped)),
+                (EXPAND_ALL, crate::i18n::text("全部展开(&X)"), 0),
+                (COLLAPSE_ALL, crate::i18n::text("全部折叠(&C)"), 0),
             ]);
         }
         if page == Page::Performance {
-            entries.push((RESOURCE_MONITOR, "打开资源监视器", 0));
+            entries.push((RESOURCE_MONITOR, crate::i18n::text("打开资源监视器"), 0));
         }
         tables::append_options(self, page, &mut entries);
-        if page == Page::Startup {
+        if self
+            .diagnostic_prompt
+            .borrow()
+            .can_request(page == Page::Startup, self.elevated)
+        {
             entries.push((
                 READ_DIAGNOSTICS,
-                "授权读取启动诊断…",
+                crate::i18n::text("授权读取启动诊断…"),
                 if self.job.borrow().is_some() {
                     MF_GRAYED
                 } else {
@@ -979,6 +1136,17 @@ impl App {
         y: i32,
         alignment: u32,
     ) -> Option<u16> {
+        self.menu_with_submenus(entries, x, y, alignment, |_| {})
+    }
+
+    fn menu_with_submenus(
+        &self,
+        entries: &[(u16, &str, u32)],
+        x: i32,
+        y: i32,
+        alignment: u32,
+        add: impl FnOnce(HMENU),
+    ) -> Option<u16> {
         let menu = unsafe { CreatePopupMenu() };
         if menu.is_null() {
             return None;
@@ -993,6 +1161,7 @@ impl App {
                 )
             };
         }
+        add(menu);
         let id = unsafe {
             TrackPopupMenu(
                 menu,
@@ -1050,9 +1219,18 @@ impl App {
             let selected = processes::selection(self).map(|process| process.id);
             processes::refresh(self, selected, false);
         }
+        if previous.history_all_processes != preferences.history_all_processes
+            && self.state.borrow().page == Page::History
+        {
+            let selected = tables::selection(self);
+            tables::refresh(self, selected.as_ref(), false);
+        }
         if let Some(sampler) = self.sampler.get() {
             if previous.rate != preferences.rate {
                 sampler.change_rate(preferences.rate);
+            }
+            if previous.full_account_name != preferences.full_account_name {
+                sampler.set_full_account_name(preferences.full_account_name);
             }
             if previous.all_history != preferences.all_history {
                 sampler.set_history_scope(preferences.all_history);
@@ -1063,15 +1241,25 @@ impl App {
         }
         self.status();
         self.button_state();
-        if !cfg!(test)
-            && let Err(error) = preferences.save()
-        {
-            win::message(self.window.get(), &format!("无法保存设置\n{error}"), true);
+        if let Err(error) = preferences.save() {
+            win::message(
+                self.window.get(),
+                &crate::local_format!(
+                    "无法保存设置\n{error}",
+                    "無法保存設定\n{error}",
+                    "Could not save settings\n{error}"
+                ),
+                true,
+            );
         }
     }
 
     fn jump(&self, page: Page, pid: u32) {
-        self.state.borrow_mut().tables.search[page as usize] = pid.to_string();
+        self.jump_filter(page, pid.to_string());
+    }
+
+    fn jump_filter(&self, page: Page, query: String) {
+        self.state.borrow_mut().search = query;
         self.switch_page(page);
         if let Some(c) = self.controls.get() {
             unsafe { SetFocus(c.table) };
@@ -1083,7 +1271,7 @@ impl App {
             MessageBoxW(
                 self.window.get(),
                 wide(text).as_ptr(),
-                wide(TITLE).as_ptr(),
+                wide(crate::i18n::text(TITLE)).as_ptr(),
                 MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
             ) == IDYES
         }
@@ -1091,13 +1279,19 @@ impl App {
 
     fn process_action(&self, command: u16) {
         let page = self.state.borrow().page;
-        if page == Page::Processes
-            && matches!(command, END | RESTART_EXPLORER)
-            && let Some(process) = processes::selection(self).filter(|p| p.desktop_shell)
+        let selected = if page == Page::Processes {
+            processes::selection(self)
+        } else {
+            tables::selected_process(self)
+        };
+        if (command == RESTART_EXPLORER || (command == END && page == Page::Processes))
+            && let Some(process) = selected.as_ref().filter(|p| p.desktop_shell)
         {
             let id = process.id;
             if self.job.borrow().is_none()
-                && self.confirm("重新启动 Windows 资源管理器？桌面和任务栏会暂时消失。")
+                && self.confirm(crate::i18n::text(
+                    "重新启动 Windows 资源管理器？桌面和任务栏会暂时消失。",
+                ))
             {
                 self.run_job(move |_| actions::restart_explorer(id).map(|()| Effect::Updated));
             }
@@ -1120,11 +1314,6 @@ impl App {
         {
             return;
         }
-        let selected = if page == Page::Processes {
-            processes::selection(self)
-        } else {
-            tables::selected_process(self)
-        };
         if let Some(process) = selected {
             self.process_action_on(command, process);
         }
@@ -1145,7 +1334,12 @@ impl App {
         if command == EFFICIENCY
             && process.efficient != Some(true)
             && self.state.borrow().preferences.confirm_efficiency
-            && !self.confirm(&format!("对 {} 启用效率模式？", process.name))
+            && !self.confirm(&crate::local_format!(
+                "对 {} 启用效率模式？",
+                "對 {} 啟用效率模式？",
+                "Enable efficiency mode for {}?",
+                process.name
+            ))
         {
             return;
         }
@@ -1162,19 +1356,71 @@ impl App {
             END => actions::end_task(id).map(|_| Effect::Updated),
             EFFICIENCY => actions::toggle_efficiency(id, priority)
                 .map(|priority| Effect::Efficiency(id, priority)),
+            DEBUG => actions::debugger::attach(id).map(|()| Effect::None),
             SWITCH => actions::switch_to(id, process.window as HWND).map(|_| Effect::Switched),
             LOCATION => actions::open_file_location(owner, id).map(|_| Effect::None),
             PROPERTIES => actions::properties(owner, id).map(|_| Effect::None),
             ONLINE => actions::search_online(owner, &process.name).map(|_| Effect::None),
             DUMP => {
                 let path = path.expect("the dump dialog returned a path");
-                actions::write_dump(id, &path).map(|_| Effect::Dump(path.display().to_string()))
+                actions::write_dump(owner, id, &path).map(|saved| {
+                    if saved {
+                        Effect::Dump(path)
+                    } else {
+                        Effect::None
+                    }
+                })
             }
             _ => Ok(Effect::None),
         });
     }
 
+    fn cancel_kernel_dump(&self) {
+        use std::os::windows::io::AsRawHandle;
+        if let Some(event) = self.cancel_dump.borrow().as_ref() {
+            unsafe {
+                windows_sys::Win32::System::Threading::SetEvent(event.as_raw_handle());
+            }
+            self.cancelling.set(true);
+        }
+    }
+
+    fn kernel_dump(&self, mode: actions::KernelDump, path: std::path::PathBuf) {
+        use windows_sys::Win32::System::Threading::CreateEventW;
+        let event = match win::owned(unsafe { CreateEventW(null(), 1, 0, null()) }) {
+            Ok(event) => Arc::new(event),
+            Err(e) => {
+                win::message(self.window.get(), &e.to_string(), true);
+                return;
+            }
+        };
+        *self.cancel_dump.borrow_mut() = Some(event.clone());
+        self.cancelling.set(false);
+        let options = self.state.borrow().preferences.kernel_dump;
+        self.run_job(move |window| {
+            mode.write(window, &path, options, &event).map(|saved| {
+                if saved {
+                    Effect::Dump(path)
+                } else {
+                    Effect::None
+                }
+            })
+        });
+        if self.job.borrow().is_none() {
+            self.cancel_dump.borrow_mut().take();
+            self.button_state();
+        }
+    }
+
     fn run_job(&self, execute: impl FnOnce(HWND) -> io::Result<Effect> + Send + 'static) {
+        self.run_com_job(COINIT_APARTMENTTHREADED as u32, execute);
+    }
+
+    fn run_com_job(
+        &self,
+        apartment_type: u32,
+        execute: impl FnOnce(HWND) -> io::Result<Effect> + Send + 'static,
+    ) {
         if self.job.borrow().is_some() {
             return;
         }
@@ -1185,10 +1431,7 @@ impl App {
             .stack_size(384 * 1024)
             .spawn(move || {
                 let apartment = unsafe {
-                    CoInitializeEx(
-                        null(),
-                        (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32,
-                    )
+                    CoInitializeEx(null(), apartment_type | COINIT_DISABLE_OLE1DDE as u32)
                 };
                 let owner = window as HWND;
                 let result = execute(owner);
@@ -1226,22 +1469,32 @@ impl App {
         if let Some(job) = job {
             let _ = job.join();
         }
+        self.cancel_dump.borrow_mut().take();
+        self.cancelling.set(false);
         let result = self.result.lock().unwrap().take();
         match result {
-            Some(Ok(Effect::Diagnostics(diagnostics))) => {
+            Some(Ok(Effect::Diagnostics(diagnostics)))
+                if self.diagnostic_prompt.borrow().access_denied =>
+            {
+                let mut diagnostics =
+                    crate::panels::startup::impact::DisplayDiagnostics::new(diagnostics);
                 self.diagnostic_failure.borrow_mut().take();
                 let selected = tables::selection(self);
-                if let crate::panels::PanelData::Startup(entries) =
-                    &mut self.state.borrow_mut().snapshot.panel
+                let on_startup = self.state.borrow().page == Page::Startup;
+                if on_startup
+                    && let crate::panels::PanelData::Startup(entries) =
+                        &mut self.state.borrow_mut().snapshot.panel
                 {
-                    diagnostics.apply(Arc::make_mut(entries));
+                    diagnostics.apply(entries);
                 }
                 *self.diagnostics.borrow_mut() = Some(diagnostics);
                 if self.state.borrow().page == Page::Startup {
                     tables::refresh(self, selected.as_ref(), false);
                 }
             }
-            Some(Ok(Effect::DiagnosticFailed(error))) => {
+            Some(Ok(Effect::DiagnosticFailed(error)))
+                if self.diagnostic_prompt.borrow().access_denied =>
+            {
                 self.record_diagnostic_failure(error.to_string(), error.code());
                 win::message(self.window.get(), &error.to_string(), true);
             }
@@ -1257,10 +1510,20 @@ impl App {
                 self.command(REFRESH, 0);
             }
             Some(Ok(Effect::Dump(path))) => {
-                win::message(self.window.get(), &format!("已保存内存转储\n{path}"), false)
+                dump_result::show(self, &path);
             }
-            Some(Ok(Effect::Message(text))) => win::message(self.window.get(), &text, false),
-            Some(Ok(Effect::Switched)) if self.state.borrow().preferences.minimize_on_use => {
+            Some(Ok(Effect::WindowTabs(text))) => win::message(self.window.get(), &text, false),
+            Some(Ok(Effect::WaitChain(report))) => self.wait_chain_result(&report),
+            Some(Ok(Effect::HistoryLaunch(actions::HistoryLaunch::Choose(apps)))) => {
+                let labels: Vec<_> = apps.iter().map(|(_, title)| title.as_str()).collect();
+                if let Some(index) = choose_history_app(self.window.get(), &labels) {
+                    let id = apps[index].0.clone();
+                    self.run_job(move |_| actions::activate_app(&id).map(|_| Effect::Switched));
+                }
+            }
+            Some(Ok(Effect::Switched | Effect::HistoryLaunch(actions::HistoryLaunch::Opened)))
+                if self.state.borrow().preferences.minimize_on_use =>
+            {
                 unsafe { ShowWindow(self.window.get(), SW_MINIMIZE) };
             }
             Some(Err(error)) => win::message(self.window.get(), &error.to_string(), true),
@@ -1268,6 +1531,55 @@ impl App {
         }
         self.button_state();
         self.status();
+    }
+
+    fn wait_chain_result(&self, report: &actions::inspection::Report) {
+        use actions::inspection::{Choice, show};
+        let owner = self.window.get();
+        let choice = match show(self.instance, owner, report) {
+            Ok(Some(choice)) => choice,
+            Ok(None) => return,
+            Err(error) => {
+                win::message(owner, &error.to_string(), true);
+                return;
+            }
+        };
+        let id = match choice {
+            Choice::Locate(id) | Choice::End(id) => id,
+        };
+        let process = self
+            .state
+            .borrow()
+            .snapshot
+            .processes
+            .iter()
+            .find(|row| row.id == id)
+            .cloned();
+        let Some(process) = process else {
+            win::message(
+                owner,
+                crate::i18n::text("原进程已退出或无法验证其身份，请重新分析等待链。"),
+                true,
+            );
+            return;
+        };
+        match choice {
+            Choice::Locate(_) => {
+                self.jump(Page::Details, id.pid);
+                tables::reveal_process(self, process);
+            }
+            Choice::End(_) => {
+                if self.confirm(&crate::local_format!(
+                    "确定要结束 {}（PID {}）吗？未保存的工作可能丢失。",
+                    "確定要結束 {}（PID {}）嗎？未保存的工作可能丟失。",
+                    "End {} (PID {})? Unsaved work may be lost.",
+                    process.name,
+                    id.pid
+                )) {
+                    self.privileged_action(actions::privileged::Action::End(vec![id]));
+                }
+            }
+        }
     }
 
     fn record_diagnostic_failure(&self, message: String, code: i32) {
@@ -1285,13 +1597,7 @@ impl App {
 
     fn start_sampler(&self, window: HWND) -> io::Result<()> {
         let state = self.state.borrow();
-        let sampler = Sampler::start(
-            window,
-            state.page,
-            state.preferences.rate,
-            state.preferences.all_history,
-            state.preferences.local_history,
-        )?;
+        let sampler = Sampler::start(window, state.page, state.preferences)?;
         let _ = self.sampler.set(sampler);
         Ok(())
     }
@@ -1337,7 +1643,15 @@ pub fn run() -> io::Result<()> {
     let app = Box::new(App::new(instance, Preferences::load()));
     let window = create_window(&app)?;
     if app.elevated {
-        win::set_text(window, &format!("{TITLE}（管理员）"));
+        win::set_text(
+            window,
+            &crate::local_format!(
+                "{}（管理员）",
+                "{}（系統管理員）",
+                "{} (Administrator)",
+                crate::i18n::text(TITLE)
+            ),
+        );
     }
     if let Some(page) = page {
         app.switch_page(page);
@@ -1372,6 +1686,76 @@ fn message_loop(app: &App, window: HWND) -> io::Result<()> {
         }
         if next == 0 {
             return Ok(());
+        }
+        if message.wParam == VK_CONTROL as usize && matches!(message.message, WM_KEYDOWN | WM_KEYUP)
+        {
+            let held = message.message == WM_KEYDOWN;
+            app.set_list_frozen(held);
+        }
+        if matches!(message.message, WM_KEYDOWN | WM_SYSKEYDOWN)
+            && let Some(c) = app.controls.get()
+        {
+            let held = |key| unsafe { GetKeyState(key as i32) < 0 };
+            let alt = held(VK_MENU);
+            let ctrl = held(VK_CONTROL);
+            let page = app.state.borrow().page;
+            let repeat = message.lParam & (1 << 30) != 0;
+            if page == Page::Settings
+                && !ctrl
+                && !held(VK_SHIFT)
+                && !repeat
+                && let Ok(key) = u8::try_from(message.wParam)
+                && c.settings.access_key(app, key, alt)
+            {
+                continue;
+            }
+            if !held(VK_SHIFT)
+                && (alt ^ ctrl)
+                && message.wParam == b'F' as usize
+                && app.state.borrow().page.searchable()
+            {
+                unsafe { SetFocus(c.search) };
+                send(c.search, EM_SETSEL, 0, -1);
+                continue;
+            }
+            if ctrl
+                && !alt
+                && !held(VK_SHIFT)
+                && page == Page::Performance
+                && message.wParam == b'C' as usize
+            {
+                app.command(COPY, 0);
+                continue;
+            }
+            if alt
+                && !ctrl
+                && !held(VK_SHIFT)
+                && let Ok(key) = u8::try_from(message.wParam)
+            {
+                if repeat {
+                    continue;
+                }
+                let action = match (page, key) {
+                    (_, b'N') => RUN,
+                    (Page::Processes, b'E') => END,
+                    (Page::Processes, b'M') => EFFICIENCY,
+                    (Page::Processes, b'R') => RESTART_EXPLORER,
+                    (Page::Processes, b'V') => OPTIONS,
+                    (Page::Processes, b'O') => LOCATION,
+                    (Page::Processes, b'I') => PROPERTIES,
+                    (Page::Processes, b'L') => ONLINE,
+                    (Page::Performance, b'C') => COPY,
+                    (Page::Performance, b'R') => RESOURCE_MONITOR,
+                    _ => 0,
+                };
+                if action != 0 {
+                    app.command(action, 0);
+                    continue;
+                }
+                if tables::access_key(app, key) {
+                    continue;
+                }
+            }
         }
         if message.message == WM_KEYDOWN {
             if message.wParam == VK_F5 as usize {
@@ -1413,7 +1797,9 @@ fn create_window(app: &App) -> io::Result<HWND> {
         lpszClassName: CLASS,
         ..Default::default()
     };
-    if unsafe { RegisterClassW(&class) } == 0 {
+    if unsafe { RegisterClassW(&class) } == 0
+        && unsafe { GetLastError() } != ERROR_CLASS_ALREADY_EXISTS
+    {
         return Err(io::Error::last_os_error());
     }
     let dpi = unsafe { GetDpiForSystem() }.max(96);
@@ -1437,7 +1823,7 @@ fn create_window(app: &App) -> io::Result<HWND> {
         CreateWindowExW(
             WS_EX_CONTROLPARENT,
             CLASS,
-            wide(TITLE).as_ptr(),
+            wide(crate::i18n::text(TITLE)).as_ptr(),
             WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
             x,
             y,
@@ -1488,6 +1874,9 @@ unsafe extern "system" fn window_proc(
                     -1
                 }
             };
+        }
+        WM_ACTIVATEAPP if wparam == 0 => {
+            app.set_list_frozen(false);
         }
         WM_SIZE => {
             if wparam != SIZE_MINIMIZED as usize {
@@ -1596,6 +1985,13 @@ unsafe extern "system" fn window_proc(
             }
             return 0;
         }
+        processes::EDGE_READY => {
+            if app.state.borrow().page == Page::Processes {
+                let selected = processes::selection(app).map(|p| p.id);
+                processes::refresh(app, selected, false);
+            }
+            return 0;
+        }
         SNAPSHOT_READY => {
             app.update();
             return 0;
@@ -1619,7 +2015,7 @@ unsafe extern "system" fn window_proc(
             return 0;
         }
         actions::replacement::ACTIVATE => {
-            app.tray.delete(window);
+            app.tray.shown();
             actions::replacement::activate_window(window);
             return 1;
         }
@@ -1632,6 +2028,7 @@ unsafe extern "system" fn window_proc(
             return 0;
         }
         WM_DESTROY => {
+            app.cancel_kernel_dump();
             app.icons.borrow_mut().stop();
             app.tray.delete(window);
             if let Some(sampler) = app.sampler.get() {
@@ -1700,4 +2097,38 @@ fn checked(value: bool) -> u32 {
 
 fn coordinates(value: LPARAM) -> (i32, i32) {
     (i32::from(value as i16), i32::from((value >> 16) as i16))
+}
+
+fn choose_history_app(window: HWND, labels: &[&str]) -> Option<usize> {
+    let menu = unsafe { CreatePopupMenu() };
+    if menu.is_null() {
+        return None;
+    }
+    let mut pt = POINT::default();
+    let choice = unsafe {
+        for (i, label) in labels.iter().enumerate() {
+            AppendMenuW(
+                menu,
+                MF_STRING,
+                i + 1,
+                wide(&label.replace('&', "&&")).as_ptr(),
+            );
+        }
+        GetCursorPos(&mut pt);
+        let choice = TrackPopupMenu(
+            menu,
+            TPM_RETURNCMD | TPM_RIGHTBUTTON,
+            pt.x,
+            pt.y,
+            0,
+            window,
+            null(),
+        );
+        DestroyMenu(menu);
+        choice
+    };
+    usize::try_from(choice)
+        .ok()?
+        .checked_sub(1)
+        .filter(|&i| i < labels.len())
 }

@@ -148,3 +148,23 @@ fn history_is_bounded_and_keeps_a_time_based_window() {
         .collect::<Vec<_>>();
     assert_eq!(values, [195.0, 197.0, 199.0]);
 }
+
+#[test]
+fn power_trend_uses_elapsed_time_and_resets_after_missing_samples() {
+    use crate::model::power::{Trend, label, score};
+    let now = Instant::now();
+    let mut trend = Trend::default();
+    assert_eq!(score(None, Some(50.0), None), None);
+    assert_eq!(score(Some(2.0), Some(4.0), Some(80.0)), Some(80.0));
+    assert_eq!(label(80.0), "非常高");
+    assert_eq!(trend.record(now, Some(0.0)), Some(0.0));
+    let gradual = trend
+        .record(now + Duration::from_secs(30), Some(80.0))
+        .unwrap();
+    assert!((10.0..30.0).contains(&gradual));
+    assert_eq!(trend.record(now + Duration::from_secs(31), None), None);
+    assert_eq!(
+        trend.record(now + Duration::from_secs(32), Some(5.0)),
+        Some(5.0)
+    );
+}

@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::mem::size_of;
 use std::ptr::{NonNull, null};
 use std::slice;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::STATUS_INFO_LENGTH_MISMATCH;
 use windows_sys::Win32::System::Memory::{
@@ -25,10 +25,118 @@ const PROCESS_HEADER_BYTES: usize = 0x100;
 const THREAD_RECORD_BYTES: usize = 0x50;
 const DISK_COUNTER_BYTES: usize = 5 * size_of::<u64>();
 
+// Windows 11 averages the last six byte shares and busy readings separately.
+pub const ACTIVITY_SAMPLES: usize = 6;
+pub type ProcessShares = [f64; ACTIVITY_SAMPLES];
+
+#[derive(Clone, Copy)]
+pub enum ActivitySource {
+    ProcessCounters { system_extra: u64 },
+    Trace { all_bytes: u128 },
+}
+
+#[derive(Default)]
+pub struct ActivityHistory {
+    busy: [f64; ACTIVITY_SAMPLES],
+    next: usize,
+    count: usize,
+    tracing: bool,
+}
+
+pub struct ActivitySample {
+    slot: usize,
+    count: usize,
+    pub mean_busy: f64,
+    total: u128,
+    system_extra: u64,
+}
+
+impl ActivityHistory {
+    pub fn record(
+        &mut self,
+        busy: Option<f64>,
+        weights: &[Option<u64>],
+        source: Option<ActivitySource>,
+    ) -> Option<ActivitySample> {
+        let valid = busy.filter(|v| (0.0..=100.0).contains(v)).zip(source);
+        let Some((busy, source)) = valid.filter(|_| weights.iter().any(Option::is_some)) else {
+            *self = Self::default();
+            return None;
+        };
+        let tracing = matches!(source, ActivitySource::Trace { .. });
+        if self.tracing != tracing {
+            *self = Self {
+                tracing,
+                ..Self::default()
+            };
+        }
+        let tracked: u128 = weights.iter().flatten().map(|&w| u128::from(w)).sum();
+        let (total, system_extra) = match source {
+            ActivitySource::ProcessCounters { system_extra } => {
+                (tracked + u128::from(system_extra), system_extra)
+            }
+            // The event stream also contains requests whose issuing PID is unavailable.
+            ActivitySource::Trace { all_bytes } => (all_bytes.max(tracked), 0),
+        };
+        let slot = self.next;
+        self.next = (slot + 1) % ACTIVITY_SAMPLES;
+        self.count = (self.count + 1).min(ACTIVITY_SAMPLES);
+        self.busy[slot] = busy;
+        Some(ActivitySample {
+            slot,
+            count: self.count,
+            mean_busy: self.busy[..self.count].iter().sum::<f64>() / self.count as f64,
+            total,
+            system_extra,
+        })
+    }
+}
+
+impl ActivitySample {
+    pub fn percent(&self, shares: &mut ProcessShares, pid: u32, bytes: Option<u64>) -> Option<f64> {
+        let Some(bytes) = bytes else {
+            shares.fill(0.0);
+            return None;
+        };
+        let extra = if pid == 4 { self.system_extra } else { 0 };
+        shares[self.slot] = if self.total == 0 {
+            0.0
+        } else {
+            (u128::from(bytes) + u128::from(extra)) as f64 / self.total as f64
+        };
+        let mean_share = shares[..self.count].iter().sum::<f64>() / self.count as f64;
+        Some((mean_share * self.mean_busy).clamp(0.0, 100.0))
+    }
+}
+
+// The native process accounting cycle converts byte deltas using elapsed time
+// rounded to whole seconds, with a minimum divisor of one at high refresh rates.
+pub fn activity_bytes(
+    previous: TransferCounters,
+    current: TransferCounters,
+    elapsed: Duration,
+) -> Option<u64> {
+    let delta = current.delta_since(previous)?.total();
+    let seconds = elapsed
+        .as_secs()
+        .saturating_add(u64::from(elapsed.subsec_millis() >= 500))
+        .max(1);
+    (!elapsed.is_zero()).then(|| {
+        if previous.total() == 0 {
+            0
+        } else {
+            delta / seconds
+        }
+    })
+}
+
 pub struct DiskQuery {
     query: QuerySystem,
     buffer: SnapshotReservation,
     buffer_bytes: usize,
+    cpu_times: HashMap<ProcessId, u64>,
+    previous_cpu_times: HashMap<ProcessId, u64>,
+    busy_time: u128,
     counters: HashMap<ProcessId, TransferCounters>,
     suspended: HashMap<ProcessId, bool>,
     sampled_at: Option<Instant>,
@@ -44,6 +152,9 @@ impl DiskQuery {
             buffer: SnapshotReservation::new()?,
             buffer_bytes: MIN_BUFFER_BYTES,
             counters: HashMap::new(),
+            cpu_times: HashMap::new(),
+            previous_cpu_times: HashMap::new(),
+            busy_time: 0,
             suspended: HashMap::new(),
             sampled_at: None,
         })
@@ -51,6 +162,9 @@ impl DiskQuery {
 
     pub fn capture(&mut self) -> bool {
         self.sampled_at = None;
+        std::mem::swap(&mut self.previous_cpu_times, &mut self.cpu_times);
+        self.cpu_times.clear();
+        self.busy_time = 0;
         self.counters.clear();
         self.suspended.clear();
         loop {
@@ -74,10 +188,26 @@ impl DiskQuery {
                 }
                 // The initialized pages are held by the guard until parsing ends.
                 let snapshot = unsafe { slice::from_raw_parts(pages.address(), required) };
-                let parsed =
-                    parse_snapshot(snapshot, &mut self.counters, &mut self.suspended).is_some();
+                let parsed = parse_snapshot(
+                    snapshot,
+                    &mut self.counters,
+                    &mut self.suspended,
+                    &mut self.cpu_times,
+                )
+                .is_some();
                 if !parsed {
                     self.suspended.clear();
+                    self.cpu_times.clear();
+                } else if !self.previous_cpu_times.is_empty() {
+                    self.busy_time = self
+                        .cpu_times
+                        .iter()
+                        .filter(|(id, _)| id.pid != 0)
+                        .filter_map(|(id, &ticks)| {
+                            cpu_time_delta(ticks, self.previous_cpu_times.get(id).copied())
+                        })
+                        .map(u128::from)
+                        .sum();
                 }
                 drop(pages);
                 self.buffer_bytes =
@@ -102,6 +232,27 @@ impl DiskQuery {
 
     pub fn sample(&self, id: ProcessId) -> Option<(TransferCounters, Instant)> {
         self.counters.get(&id).copied().zip(self.sampled_at)
+    }
+
+    /// Windows weights the machine's processor utility by each process's share
+    /// of non-idle kernel and user time, including interrupt work in the total.
+    pub fn utility(
+        &self,
+        id: ProcessId,
+        total: Option<f64>,
+        interrupt: Option<u64>,
+    ) -> Option<f64> {
+        let delta = cpu_time_delta(
+            *self.cpu_times.get(&id)?,
+            self.previous_cpu_times.get(&id).copied(),
+        )?;
+        let denominator = self.busy_time + u128::from(interrupt?);
+        let total = total?;
+        Some(if denominator == 0 {
+            0.0
+        } else {
+            total * delta as f64 / denominator as f64
+        })
     }
 
     pub fn suspended(&self, id: ProcessId) -> Option<bool> {
@@ -166,10 +317,15 @@ impl Drop for SnapshotPages<'_> {
     }
 }
 
+fn cpu_time_delta(ticks: u64, previous: Option<u64>) -> Option<u64> {
+    ticks.checked_sub(previous.filter(|&value| value != 0)?)
+}
+
 fn parse_snapshot(
     mut bytes: &[u8],
     counters: &mut HashMap<ProcessId, TransferCounters>,
     suspended: &mut HashMap<ProcessId, bool>,
+    cpu_times: &mut HashMap<ProcessId, u64>,
 ) -> Option<()> {
     loop {
         let next = u32::from_le_bytes(read(bytes, 0)?) as usize;
@@ -180,14 +336,22 @@ fn parse_snapshot(
         if let Some((id, totals)) = disk_counters(entry) {
             counters.insert(id, totals);
         }
-        if let Some(state) = thread_suspension(entry) {
-            let pid = u64::from_le_bytes(read(entry, 0x50)?);
-            let started = u64::from_le_bytes(read(entry, 0x20)?);
-            if let Ok(pid) = u32::try_from(pid)
-                && pid != 0
-                && started != 0
-            {
-                suspended.insert(ProcessId { pid, started }, state);
+        let pid = u64::from_le_bytes(read(entry, 0x50)?);
+        let started = u64::from_le_bytes(read(entry, 0x20)?);
+        if let Ok(pid) = u32::try_from(pid)
+            && (pid == 0 || started != 0)
+        {
+            let id = ProcessId { pid, started };
+            // KernelTime and UserTime are in 100 ns units. CycleTime at 0x18
+            // is a different measure, especially on heterogeneous processors.
+            let user = u64::from_le_bytes(read(entry, 0x28)?);
+            let kernel = u64::from_le_bytes(read(entry, 0x30)?);
+            cpu_times.insert(
+                if pid == 0 { ProcessId::default() } else { id },
+                user.checked_add(kernel)?,
+            );
+            if let Some(state) = thread_suspension(entry) {
+                suspended.insert(id, state);
             }
         }
         if next == 0 {

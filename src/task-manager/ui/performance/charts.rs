@@ -5,6 +5,7 @@ struct Chart {
     now: Instant,
     scale: f64,
     stroke: i32,
+    span: std::time::Duration,
 }
 
 impl Chart {
@@ -30,12 +31,12 @@ impl Chart {
     fn line(self, area: RECT, history: &History, fill: Option<COLORREF>) {
         let mut points = [POINT::default(); HISTORY_LENGTH + 2];
         let mut length = 0;
-        for sample in history.recent(self.now) {
+        for sample in history.within(self.now, self.span) {
             let time = (self
                 .now
                 .saturating_duration_since(sample.time)
                 .as_secs_f64()
-                / HISTORY_SPAN.as_secs_f64())
+                / self.span.as_secs_f64())
             .min(1.0);
             points[length] = POINT {
                 x: area.right - (time * f64::from(area.right - area.left)) as i32,
@@ -100,7 +101,7 @@ use windows_sys::core::{PCWSTR, w};
 use super::super::processes::{Network, Size, Transfer};
 use super::super::{App, app, scale, send, style};
 use super::{COMPOSITION_LABELS, DeviceColors, Timelines, colors, key};
-use crate::model::{DeviceKind, HISTORY_LENGTH, HISTORY_SPAN, History, MemoryComposition};
+use crate::model::{DeviceKind, HISTORY_LENGTH, History, MemoryComposition};
 
 #[cfg(test)]
 #[path = "../../../../tests/task-manager/charts.rs"]
@@ -110,13 +111,16 @@ pub(in crate::ui) const CLASS: PCWSTR = w!("RustTaskManagerGraph");
 
 pub(in crate::ui) fn register(instance: HINSTANCE) -> io::Result<()> {
     let class = WNDCLASSW {
+        style: CS_DBLCLKS,
         lpfnWndProc: Some(graph_proc),
         hInstance: instance,
         hCursor: unsafe { LoadCursorW(null_mut(), IDC_ARROW) },
         lpszClassName: CLASS,
         ..Default::default()
     };
-    if unsafe { RegisterClassW(&class) } == 0 {
+    if unsafe { RegisterClassW(&class) } == 0
+        && unsafe { GetLastError() } != ERROR_CLASS_ALREADY_EXISTS
+    {
         Err(io::Error::last_os_error())
     } else {
         Ok(())
@@ -130,6 +134,19 @@ unsafe extern "system" fn graph_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match message {
+        WM_LBUTTONDOWN => {
+            if let Some(app) = app(unsafe { GetParent(window) }) {
+                let (x, y) = super::super::coordinates(lparam);
+                engine_heading(app, window, POINT { x, y });
+            }
+            0
+        }
+        WM_LBUTTONDBLCLK => {
+            if let Some(app) = app(unsafe { GetParent(window) }) {
+                app.command(super::SUMMARY, 0);
+            }
+            0
+        }
         WM_ERASEBKGND => 1,
         WM_PAINT => {
             let mut paint = PAINTSTRUCT::default();
@@ -187,17 +204,55 @@ fn paint_charts(app: &App, dc: HDC, bounds: RECT) {
         font: app.small_font.get(),
         palette,
         colors: colors(device.kind, palette),
+        span: view.graph_rate.interval() * 60,
         now,
     };
     match device.kind {
+        DeviceKind::Cpu if view.numa && !view.nodes.is_empty() => {
+            let columns = (view.nodes.len() as f64).sqrt().ceil() as i32;
+            let rows = view.nodes.len().div_ceil(columns as usize) as i32;
+            for (i, (id, (line, kernel))) in view.nodes.iter().enumerate() {
+                let (w, h) = (
+                    (bounds.right - bounds.left) / columns,
+                    (bounds.bottom - bounds.top) / rows,
+                );
+                let (left, top) = (
+                    bounds.left + (i as i32 % columns) * w,
+                    bounds.top + (i as i32 / columns) * h,
+                );
+                let cell = RECT {
+                    left,
+                    top,
+                    right: left + w - graph.s(4),
+                    bottom: top + h - graph.s(4),
+                };
+                let title =
+                    crate::local_format!("NUMA 节点 {id}", "NUMA 節點 {id}", "NUMA node {id}");
+                graph.usage(cell, line, &title, "100%");
+                if view.show_kernel
+                    && let Some((area, _)) = graph.axes(cell, &title, "100%")
+                {
+                    graph
+                        .chart(graph.colors.secondary, 100.0)
+                        .line(area, kernel, None);
+                }
+            }
+        }
         DeviceKind::Cpu if view.per_cpu && !view.cores.is_empty() => graph.cores(
             bounds,
             &view.cores,
             view.show_kernel.then_some(view.core_kernels.as_slice()),
         ),
         DeviceKind::Cpu if view.show_kernel => {
-            graph.usage(bounds, &history.usage, "利用率 / 内核时间", "100%");
-            if let Some((area, _)) = graph.axes(bounds, "利用率 / 内核时间", "100%") {
+            graph.usage(
+                bounds,
+                &history.usage,
+                crate::i18n::text("利用率 / 内核时间"),
+                "100%",
+            );
+            if let Some((area, _)) =
+                graph.axes(bounds, crate::i18n::text("利用率 / 内核时间"), "100%")
+            {
                 graph
                     .chart(graph.colors.secondary, 100.0)
                     .line(area, &view.kernel, None);
@@ -215,59 +270,155 @@ fn paint_charts(app: &App, dc: HDC, bounds: RECT) {
             graph.usage(
                 usage,
                 &history.usage,
-                "内存使用量",
+                crate::i18n::text("内存使用量"),
                 &Size(snapshot.memory.total as f64).to_string(),
             );
             graph.composition(composition, snapshot.memory.composition);
         }
         DeviceKind::Disk => {
             let (activity, throughput) = split(bounds, graph.s(12));
-            graph.usage(activity, &history.usage, "活动时间", "100%");
-            let maximum = peak(history, now, 1024.0 * 1024.0);
+            graph.usage(
+                activity,
+                &history.usage,
+                crate::i18n::text("活动时间"),
+                "100%",
+            );
+            let maximum = peak(history, now, graph.span, 1024.0 * 1024.0);
             graph.pair(
                 throughput,
                 history,
-                "磁盘传输速率",
-                ["读取", "写入"],
+                crate::i18n::text("磁盘传输速率"),
+                [crate::i18n::text("读取"), crate::i18n::text("写入")],
                 maximum,
                 &Transfer(maximum).to_string(),
             );
         }
         DeviceKind::Network => {
-            let maximum = peak(history, now, 125.0);
+            let maximum = peak(history, now, graph.span, 125.0);
             graph.pair(
                 bounds,
                 history,
-                "吞吐量",
-                ["接收", "发送"],
+                crate::i18n::text("吞吐量"),
+                [crate::i18n::text("接收"), crate::i18n::text("发送")],
                 maximum,
                 &Network(maximum).to_string(),
             );
         }
-        DeviceKind::Gpu | DeviceKind::Npu
-            if device.shared.is_some() || device.dedicated.is_some() =>
-        {
-            let (usage, memory) = split(bounds, graph.s(12));
+        DeviceKind::Gpu | DeviceKind::Npu => {
+            let has_memory = device.shared.is_some() || device.dedicated.is_some();
+            let (usage, memory) = if has_memory {
+                split(bounds, graph.s(12))
+            } else {
+                (bounds, RECT::default())
+            };
             let chosen = view
                 .engine_selection
                 .get(&key(device))
                 .map(|name| name.as_ref());
-            if bounds.bottom - bounds.top < graph.s(270) && chosen.is_none() {
-                graph.usage(usage, &history.usage, "利用率", "100%");
-            } else {
-                graph.engines(usage, history, chosen);
+            graph.engines(usage, history, chosen, view.engine_slots.get(&key(device)));
+            if !has_memory {
+                return;
             }
-            let maximum = peak(history, now, 1024.0);
+            let maximum = peak(history, now, graph.span, 1024.0);
             graph.pair(
                 memory,
                 history,
-                "内存使用量",
-                ["专用", "共享"],
+                crate::i18n::text("内存使用量"),
+                [crate::i18n::text("专用"), crate::i18n::text("共享")],
                 maximum,
                 &Size(maximum).to_string(),
             );
         }
-        _ => graph.usage(bounds, &history.usage, "利用率", "100%"),
+        _ => graph.usage(bounds, &history.usage, crate::i18n::text("利用率"), "100%"),
+    }
+}
+
+fn engine_cell(bounds: RECT, count: usize, index: usize, dpi: u32) -> RECT {
+    let columns = count.min(2);
+    let rows = count.div_ceil(columns);
+    let w = (bounds.right - bounds.left) / columns as i32;
+    let h = (bounds.bottom - bounds.top) / rows as i32;
+    let left = bounds.left + (index % columns) as i32 * w;
+    let top = bounds.top + (index / columns) as i32 * h;
+    RECT {
+        left,
+        top,
+        right: left + w - scale(6, dpi),
+        bottom: top + h - scale(4, dpi),
+    }
+}
+
+fn engine_at_heading(bounds: RECT, count: usize, dpi: u32, point: POINT) -> Option<usize> {
+    (0..count).find(|&i| {
+        let cell = engine_cell(bounds, count, i, dpi);
+        point.x >= cell.left
+            && point.x < cell.right
+            && point.y >= cell.top
+            && point.y < (cell.top + scale(21, dpi)).min(cell.bottom)
+    })
+}
+
+fn engine_heading(app: &App, window: HWND, mut point: POINT) {
+    let mut bounds = RECT::default();
+    unsafe { GetClientRect(window, &mut bounds) };
+    let state = app.state.borrow();
+    let view = &state.performance;
+    let Some(device) = view.device(&state.snapshot) else {
+        return;
+    };
+    if !matches!(device.kind, DeviceKind::Gpu | DeviceKind::Npu) {
+        return;
+    }
+    let key = key(device);
+    let Some(history) = view.histories.get(&key) else {
+        return;
+    };
+    let single = view.engine_selection.contains_key(&key);
+    if device.shared.is_some() || device.dedicated.is_some() {
+        bounds = split(bounds, scale(12, app.dpi())).0;
+    }
+    let count = if single {
+        1
+    } else {
+        history.engines.len().min(4)
+    };
+    let Some(slot) = engine_at_heading(bounds, count, app.dpi(), point) else {
+        return;
+    };
+    let names: Vec<_> = history.engines.keys().cloned().collect();
+    let current = if single {
+        view.engine_selection.get(&key)
+    } else {
+        view.engine_slots
+            .get(&key)
+            .and_then(|slots| slots[slot].as_ref())
+            .or_else(|| names.get(slot))
+    }
+    .cloned();
+    drop(state);
+    let entries: Vec<_> = names
+        .iter()
+        .enumerate()
+        .map(|(i, name)| {
+            (
+                1 + i as u16,
+                name.as_ref(),
+                super::checked(Some(name) == current.as_ref()),
+            )
+        })
+        .collect();
+    unsafe { ClientToScreen(window, &mut point) };
+    if let Some(i) = app.menu_choice(&entries, point.x, point.y, TPM_LEFTALIGN)
+        && let Some(name) = names.get(usize::from(i) - 1)
+    {
+        let mut state = app.state.borrow_mut();
+        if single {
+            state.performance.engine_selection.insert(key, name.clone());
+        } else {
+            state.performance.engine_slots.entry(key).or_default()[slot] = Some(name.clone());
+        }
+        drop(state);
+        unsafe { InvalidateRect(window, std::ptr::null(), 0) };
     }
 }
 
@@ -285,11 +436,11 @@ fn split(bounds: RECT, gap: i32) -> (RECT, RECT) {
     )
 }
 
-fn peak(history: &Timelines, now: Instant, minimum: f64) -> f64 {
+fn peak(history: &Timelines, now: Instant, span: std::time::Duration, minimum: f64) -> f64 {
     let maximum = history
         .incoming
-        .recent(now)
-        .chain(history.outgoing.recent(now))
+        .within(now, span)
+        .chain(history.outgoing.within(now, span))
         .fold(minimum, |peak, point| peak.max(point.value));
     // Power-of-two steps keep the scale steady through small rate changes.
     2.0_f64.powf(maximum.log2().ceil())
@@ -301,38 +452,34 @@ struct Graph {
     font: HFONT,
     palette: style::Palette,
     colors: DeviceColors,
+    span: std::time::Duration,
     now: Instant,
 }
 
 impl Graph {
-    fn engines(&self, bounds: RECT, history: &Timelines, chosen: Option<&str>) {
+    fn engines(
+        &self,
+        bounds: RECT,
+        history: &Timelines,
+        chosen: Option<&str>,
+        slots: Option<&[Option<std::sync::Arc<str>>; 4]>,
+    ) {
         if let Some((name, line)) = chosen.and_then(|name| history.engines.get_key_value(name)) {
-            self.usage(bounds, line, name, "100%");
+            self.usage(bounds, line, &format!("{name} ▾"), "100%");
             return;
         }
         if history.engines.is_empty() {
-            self.usage(bounds, &history.usage, "利用率", "100%");
+            self.usage(bounds, &history.usage, crate::i18n::text("利用率"), "100%");
             return;
         }
         let count = history.engines.len().min(4);
-        let columns = count.min(2) as i32;
-        let rows = count.div_ceil(columns as usize) as i32;
-        let width = (bounds.right - bounds.left) / columns;
-        let height = (bounds.bottom - bounds.top) / rows;
-        for (index, (name, line)) in history.engines.iter().take(count).enumerate() {
-            let left = bounds.left + index as i32 % columns * width;
-            let top = bounds.top + index as i32 / columns * height;
-            self.usage(
-                RECT {
-                    left,
-                    top,
-                    right: left + width - self.s(6),
-                    bottom: top + height - self.s(4),
-                },
-                line,
-                name,
-                "100%",
-            );
+        for (index, default) in history.engines.iter().take(count).enumerate() {
+            let (name, line) = slots
+                .and_then(|s| s[index].as_ref())
+                .and_then(|name| history.engines.get_key_value(name))
+                .unwrap_or(default);
+            let cell = engine_cell(bounds, count, index, self.dpi);
+            self.usage(cell, line, &format!("{name} ▾"), "100%");
         }
     }
 
@@ -358,6 +505,7 @@ impl Graph {
             now: self.now,
             scale: maximum,
             stroke: self.s(1),
+            span: self.span,
         }
     }
 
@@ -381,8 +529,16 @@ impl Graph {
             top: area.bottom + self.s(2),
             ..bounds
         };
-        self.label("60 秒前", footer, DT_LEFT);
-        self.label("现在", footer, DT_RIGHT);
+        self.label(
+            match self.span.as_secs() {
+                30 => crate::i18n::text("30 秒前"),
+                240 => crate::i18n::text("4 分钟前"),
+                _ => crate::i18n::text("60 秒前"),
+            },
+            footer,
+            DT_LEFT,
+        );
+        self.label(crate::i18n::text("现在"), footer, DT_RIGHT);
         Some((area, footer))
     }
 
@@ -443,7 +599,8 @@ impl Graph {
     }
 
     fn cores(&self, bounds: RECT, cores: &[History], kernels: Option<&[History]>) {
-        let Some((area, _)) = self.axes(bounds, "逻辑处理器利用率", "100%") else {
+        let Some((area, _)) = self.axes(bounds, crate::i18n::text("逻辑处理器利用率"), "100%")
+        else {
             return;
         };
         let columns = (cores.len() as f64).sqrt().ceil() as i32;
@@ -479,7 +636,7 @@ impl Graph {
             bottom: bounds.top + self.s(18),
             ..bounds
         };
-        self.label("内存组合", heading, DT_LEFT);
+        self.label(crate::i18n::text("内存组合"), heading, DT_LEFT);
         let Some(composition) = composition else {
             self.label(
                 "—",
@@ -520,6 +677,7 @@ impl Graph {
         style::fill(self.dc, bar, self.colors.line);
         let edges = composition_edges(bytes, width);
         for (index, ((label, bytes), color)) in COMPOSITION_LABELS
+            .map(crate::i18n::text)
             .into_iter()
             .zip(bytes)
             .zip(colors)

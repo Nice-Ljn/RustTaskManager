@@ -107,9 +107,9 @@ fn shell_token() -> io::Result<std::os::windows::io::OwnedHandle> {
     let shell = unsafe { GetShellWindow() };
     let mut pid = 0;
     if shell.is_null() || unsafe { GetWindowThreadProcessId(shell, &mut pid) } == 0 {
-        return Err(io::Error::other(
+        return Err(io::Error::other(crate::i18n::text(
             "无法找到普通权限的桌面会话，请先启动 Windows 资源管理器",
-        ));
+        )));
     }
     let process = owned(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) })?;
     let mut token = null_mut();
@@ -143,9 +143,9 @@ fn ordinary_primary(token: HANDLE) -> io::Result<std::os::windows::io::OwnedHand
         return Err(io::Error::last_os_error());
     }
     if elevation.TokenIsElevated != 0 {
-        return Err(io::Error::other(
+        return Err(io::Error::other(crate::i18n::text(
             "桌面会话已提升权限，无法按普通权限启动任务管理器",
-        ));
+        )));
     }
     let mut primary = null_mut();
     if unsafe {
@@ -187,9 +187,9 @@ fn desktop_token() -> io::Result<std::os::windows::io::OwnedHandle> {
         )
     } == 0
     {
-        return Err(io::Error::other(
+        return Err(io::Error::other(crate::i18n::text(
             "无法取得普通权限令牌，可使用 --restore-system-task-manager 恢复系统入口",
-        ));
+        )));
     }
     let linked = owned(linked.LinkedToken)?;
     ordinary_primary(linked.as_raw_handle())
@@ -212,7 +212,7 @@ fn launch_as_desktop_user() -> io::Result<()> {
     let target = system_targets()
         .into_iter()
         .next()
-        .ok_or_else(|| io::Error::other("无法定位系统任务管理器"))?;
+        .ok_or_else(|| io::Error::other(crate::i18n::text("无法定位系统任务管理器")))?;
     let application = wide(&exe.to_string_lossy());
     let mut command = wide(&format!(
         "\"{}\" {ENTRY} \"{}\"",

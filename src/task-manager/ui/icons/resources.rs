@@ -1,13 +1,14 @@
 //! Artwork for rows without a live process. Resolution stays on a worker so a
 //! shortcut, package registration, or account lookup cannot block the list.
 use super::*;
-use crate::win::identity::window_property;
+#[cfg(test)]
+use crate::win::identity::strip_device;
+use crate::win::identity::{package_family, shell_identity, window_property};
 use std::path::{Path, PathBuf};
 use windows::Win32::System::WinRT::{RO_INIT_SINGLETHREADED, RoInitialize, RoUninitialize};
 use windows_sys::Win32::{
     Foundation::LocalFree,
     Security::{Authorization::ConvertSidToStringSidW, LookupAccountNameW, SidTypeUser},
-    Storage::FileSystem::QueryDosDeviceW,
     System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW},
     UI::Shell::{
         FOLDERID_ProgramData, SHGSI_ICON, SHGSI_SMALLICON, SHGetStockIconInfo, SHSTOCKICONINFO,
@@ -172,19 +173,6 @@ fn load_source(source: &Source, dpi: u32) -> Option<Arc<Icon>> {
     }
 }
 
-fn package_family(full_name: &str) -> Option<String> {
-    use windows_sys::Win32::Storage::Packaging::Appx::PackageFamilyNameFromFullName;
-    if full_name.chars().any(char::is_control) {
-        return None;
-    }
-    let mut family = [0u16; 256];
-    let mut length = family.len() as u32;
-    let result = unsafe {
-        PackageFamilyNameFromFullName(wide(full_name).as_ptr(), &mut length, family.as_mut_ptr())
-    };
-    (result == 0).then(|| from_wide(&family))
-}
-
 // SRUM can retain many old package versions. Its package-level records do not
 // identify an individual application in a multi-app package.
 fn package_logo(family: &str, size: i32) -> Option<Arc<Icon>> {
@@ -292,41 +280,6 @@ pub(super) fn fallback() -> Option<Arc<Icon>> {
     stock(SIID_APPLICATION)
 }
 
-fn shell_identity(identity: &str) -> Option<String> {
-    if identity.is_empty() || identity.chars().any(char::is_control) {
-        return None;
-    }
-    if identity.starts_with("shell:AppsFolder\\") {
-        return Some(identity.into());
-    }
-    if identity.contains('!') && !identity.contains(['\\', '/']) {
-        return Some(format!("shell:AppsFolder\\{identity}"));
-    }
-    if identity.to_ascii_lowercase().starts_with("\\device\\") {
-        for drive in b'A'..=b'Z' {
-            let drive = format!("{}:", drive as char);
-            let mut buffer = [0u16; 32768];
-            if unsafe {
-                QueryDosDeviceW(
-                    wide(&drive).as_ptr(),
-                    buffer.as_mut_ptr(),
-                    buffer.len() as u32,
-                )
-            } == 0
-            {
-                continue;
-            }
-            let device = from_wide(&buffer);
-            if let Some(rest) = strip_device(identity, &device) {
-                return Some(format!("{drive}{rest}"));
-            }
-        }
-        return None;
-    }
-    let identity = identity.strip_prefix("\\??\\").unwrap_or(identity);
-    Path::new(identity).is_absolute().then(|| identity.into())
-}
-
 pub(super) fn window_identity(window: HWND) -> Option<String> {
     window_property(window, 5)
 }
@@ -343,12 +296,6 @@ fn resource_location(location: &str) -> (&str, i32) {
         .and_then(|(path, index)| Some((path, index.trim().parse().ok()?)))
         .unwrap_or((location, 0));
     (path.trim().trim_start_matches('@').trim_matches('"'), index)
-}
-
-fn strip_device<'a>(identity: &'a str, device: &str) -> Option<&'a str> {
-    let prefix = identity.get(..device.len())?;
-    let rest = identity.get(device.len()..)?;
-    (prefix.eq_ignore_ascii_case(device) && rest.starts_with('\\')).then_some(rest)
 }
 
 fn account_picture(account: &str, size: i32) -> Option<Arc<Icon>> {

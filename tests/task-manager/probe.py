@@ -3,6 +3,7 @@
 import argparse
 import ctypes as ct
 import json
+import math
 import statistics
 import subprocess
 import time
@@ -95,6 +96,8 @@ memory_info = bind(
     psapi, "GetProcessMemoryInfo", wt.BOOL, wt.HANDLE, ct.POINTER(MemoryCounters), wt.DWORD
 )
 performance_info = bind(psapi, "GetPerformanceInfo", wt.BOOL, ct.POINTER(PerformanceInfo), wt.DWORD)
+handle_count = bind(kernel32, "GetProcessHandleCount", wt.BOOL, wt.HANDLE, ct.POINTER(wt.DWORD))
+gui_resources = bind(user32, "GetGuiResources", wt.DWORD, wt.HANDLE, wt.DWORD)
 
 
 def send(window, message, wparam=0, lparam=0):
@@ -155,6 +158,65 @@ def read_memory(handle):
     )
 
 
+def measure_phases(window, handle, seconds):
+    navigation = child_window(window, 100)
+    status = child_window(window, 115)
+    select_page(window, navigation, 0)
+    refresh = label(status)
+    if any(marker in refresh for marker in ("已暂停", "已暫停", "Paused")):
+        raise RuntimeError("Sampling is paused; the probe does not change user preferences")
+    metrics = ("private_mib", "working_set_mib", "handles", "gdi_objects", "user_objects")
+    report = {"requested_seconds": seconds, "initial_status": refresh, "phases": {}}
+    started = time.monotonic()
+    for name in ("processes", "switching", "recovery"):
+        if name != "switching":
+            select_page(window, navigation, 0)
+        phase_start = time.monotonic()
+        end = phase_start + seconds / 3
+        samples = []
+        page = None
+        while (now := time.monotonic()) < end or not samples:
+            # Only navigate our hidden app. Startup diagnostics and system actions are excluded.
+            target = (5, 1, 6, 0)[int((now - phase_start) // 5) % 4] if name == "switching" else 0
+            if target != page:
+                select_page(window, navigation, target)
+                page = target
+            private, working, _, _ = read_memory(handle)
+            handles = wt.DWORD()
+            if not handle_count(handle, ct.byref(handles)):
+                raise ct.WinError(ct.get_last_error())
+            gui = []
+            for kind in (0, 1):
+                ct.set_last_error(0)
+                count = gui_resources(handle, kind)
+                if not count and ct.get_last_error():
+                    raise ct.WinError(ct.get_last_error())
+                gui.append(count)
+            values = (round(private, 3), round(working, 3), handles.value, *gui)
+            samples.append(
+                {
+                    "seconds": round(time.monotonic() - started, 3),
+                    "page": page,
+                    **dict(zip(metrics, values, strict=True)),
+                }
+            )
+            time.sleep(min(1.0, max(0.0, end - time.monotonic())))
+        summary = {}
+        for key in metrics:
+            values = [sample[key] for sample in samples]
+            k = max(1, len(values) // 4)
+            summary[key] = {
+                "peak": max(values),
+                "end": values[-1],
+                "first_quarter_median": statistics.median(values[:k]),
+                "last_quarter_median": statistics.median(values[-k:]),
+            }
+        report["phases"][name] = {"summary": summary, "samples": samples}
+    report["elapsed_seconds"] = round(time.monotonic() - started, 2)
+    report["final_status"] = label(status)
+    return report
+
+
 def measure(window, handle, pid, seconds, all_pages=True):
     navigation, edit, tasks, devices, table, status = (
         child_window(window, identifier) for identifier in (100, 103, 106, 107, 126, 115)
@@ -170,7 +232,9 @@ def measure(window, handle, pid, seconds, all_pages=True):
             deadline = time.monotonic() + 20
             while time.monotonic() < deadline:
                 text = label(status)
-                if not text.startswith(("正在读取", "正在采集")):
+                if not text.startswith(
+                    ("正在读取", "正在讀取", "正在采集", "Reading ", "Collecting ")
+                ):
                     break
                 time.sleep(0.05)
             else:
@@ -233,11 +297,21 @@ def main():
     parser.add_argument("--seconds", type=float, default=60)
     parser.add_argument("--visible", action="store_true")
     parser.add_argument(
+        "--phased",
+        action="store_true",
+        help="hidden idle, page switching and recovery memory/handle test",
+    )
+    parser.add_argument(
+        "--report", type=Path, help="write JSON, including individual phased samples"
+    )
+    parser.add_argument(
         "--two-pages", action="store_true", help="measure the original two-page flow"
     )
     args = parser.parse_args()
-    if args.seconds <= 0:
+    if not math.isfinite(args.seconds) or args.seconds <= 0:
         parser.error("--seconds must be positive")
+    if args.phased and (args.two_pages or args.visible):
+        parser.error("--phased must run hidden and cannot be combined with --two-pages")
     startup = subprocess.STARTUPINFO()
     if not args.visible:
         startup.dwFlags |= subprocess.STARTF_USESHOWWINDOW
@@ -250,11 +324,17 @@ def main():
         handle = open_process(0x1000, False, process.pid)
         if not handle:
             raise ct.WinError(ct.get_last_error())
-        print(
-            json.dumps(
-                measure(window, handle, process.pid, args.seconds, not args.two_pages), indent=2
-            )
+        result = (
+            measure_phases(window, handle, args.seconds)
+            if args.phased
+            else measure(window, handle, process.pid, args.seconds, not args.two_pages)
         )
+        if args.report:
+            args.report.parent.mkdir(parents=True, exist_ok=True)
+            args.report.write_text(json.dumps(result, indent=2), encoding="utf-8")
+        if args.phased:
+            result["phases"] = {key: data["summary"] for key, data in result["phases"].items()}
+        print(json.dumps(result, indent=2))
     finally:
         if handle:
             close_handle(handle)

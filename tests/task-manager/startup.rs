@@ -1,4 +1,127 @@
 use super::*;
+use crate::win::wide;
+
+#[test]
+fn unsupported_missing_and_unreadable_tasks_are_not_offered_for_writes() {
+    let kind = Some(targets::TaskKind::FullTrust);
+    assert_eq!(
+        effective_package_status(2, kind, Ok(Some(0))),
+        Status::DisabledByPolicy
+    );
+    assert_eq!(
+        effective_package_status(2, kind, Ok(Some(1))),
+        Status::Enabled
+    );
+    assert_eq!(
+        effective_package_status(3, kind, Ok(None)),
+        Status::DisabledByPolicy
+    );
+    assert_eq!(effective_package_status(2, None, Ok(None)), Status::Unknown);
+    assert_eq!(
+        effective_package_status(2, kind, Err(io::Error::from_raw_os_error(5))),
+        Status::Unknown
+    );
+}
+
+#[test]
+fn startup_display_name_uses_description_without_changing_registration_identity() {
+    let exe = std::env::current_exe().unwrap();
+    let description = crate::win::version_string(&exe, "FileDescription").unwrap();
+    assert_eq!(display_name(Some(&exe), "registry-only-name"), description);
+    assert_eq!(&*display_name(None, "custom name"), "custom name");
+}
+
+#[test]
+fn comparison_reports_exact_measured_values_and_leaves_out_private_commands() {
+    let entry = Entry {
+        source: Source::UserRun,
+        key: "private-key".into(),
+        name: "=name\tline".into(),
+        publisher: None,
+        command: "private-command --private-option".into(),
+        path: None,
+        status: Status::Enabled,
+        package_state: None,
+        package_runtime: None,
+        disabled_at: None,
+        impact: Some(impact::Usage {
+            cpu_us: 1234,
+            disk_bytes: 0,
+        }),
+        impact_error: None,
+    };
+    assert!(impact_report(std::iter::empty()).is_none());
+    let unknown = Entry {
+        impact: None,
+        ..entry.clone()
+    };
+    let text = impact_report([&entry, &unknown].into_iter()).unwrap();
+    let rows: Vec<_> = text.lines().collect();
+    assert_eq!(rows.len(), 3);
+    assert!(rows[1].starts_with("'=name line\t") && rows[1].ends_with("\t1.234\t0"));
+    assert!(rows[2].ends_with("\t未测量\t未测量"));
+    assert!(!text.contains("private"));
+}
+
+#[test]
+#[ignore = "read-only startup inventory for this Windows login; never requests elevation"]
+fn live_startup_inventory() {
+    let entries = enumerate();
+    let states = runtime::inventory().unwrap();
+    let mut packaged = 0;
+    let mut timestamps = 0;
+    for entry in entries
+        .iter()
+        .filter(|entry| entry.package_task().is_some())
+    {
+        let mut bytes = [0; 4];
+        let key = Key::open(
+            HKEY_CURRENT_USER,
+            &format!("{APP_MODEL}\\{}", entry.key),
+            KEY_QUERY_VALUE,
+        )
+        .unwrap();
+        assert_eq!(key.read("State", RRF_RT_REG_DWORD, &mut bytes).unwrap(), 4);
+        let raw = u32::from_le_bytes(bytes);
+        assert_eq!(entry.package_state, Some(raw));
+        let (family, task) = entry.package_task().unwrap();
+        let kind = targets::task_kind(family, task);
+        assert_eq!(
+            entry.status,
+            package_display_status(
+                raw,
+                kind,
+                startup_support(kind),
+                states.get(&runtime::key(family, task))
+            )
+        );
+        assert_eq!(
+            entry.package_runtime.as_ref().map(|p| p.state),
+            states.get(&runtime::key(family, task)).map(|p| p.state)
+        );
+        if let Some(at) = entry.disabled_at {
+            let mut raw_time = [0; 8];
+            assert_eq!(
+                key.read("LastDisabledTime", RRF_RT_REG_QWORD, &mut raw_time)
+                    .unwrap(),
+                8
+            );
+            assert_eq!(
+                at / 10_000_000 - 11_644_473_600,
+                u64::from_le_bytes(raw_time)
+            );
+            timestamps += 1;
+        }
+        packaged += 1;
+    }
+    println!(
+        "startup entries={}, packaged states re-read={}, packaged disable times={timestamps}, CPU/disk measurements={}, diagnostic access denied={}",
+        entries.len(),
+        packaged,
+        entries.iter().filter(|e| e.impact.is_some()).count(),
+        entries.iter().any(|e| e.impact_error == Some(5))
+    );
+}
 
 #[test]
 fn packaged_startup_changes_are_isolated_and_respect_policy_and_stale_state() {
@@ -16,19 +139,46 @@ fn packaged_startup_changes_are_isolated_and_respect_policy_and_stale_state() {
     key.write("State", REG_DWORD, &0u32.to_le_bytes()).unwrap();
     key.write("UserEnabledStartupOnce", REG_DWORD, &42u32.to_le_bytes())
         .unwrap();
-    change_package_state(&fixture.0, Status::Disabled, true).unwrap();
+    key.write("State", REG_DWORD, &1u32.to_le_bytes()).unwrap();
+    assert!(change_package_state(&fixture.0, 0, true).is_err());
     let reader = Key::open(HKEY_CURRENT_USER, &fixture.0, KEY_QUERY_VALUE).unwrap();
+    assert_eq!(package_disabled_at(&reader, Status::Disabled), None);
+    key.write("LastDisabledTime", REG_DWORD, &123u32.to_le_bytes())
+        .unwrap();
+    assert_eq!(package_disabled_at(&reader, Status::Disabled), None);
+    for invalid in [0u64, u64::MAX] {
+        key.write("LastDisabledTime", REG_QWORD, &invalid.to_le_bytes())
+            .unwrap();
+        assert_eq!(package_disabled_at(&reader, Status::Disabled), None);
+    }
+    key.write(
+        "LastDisabledTime",
+        REG_QWORD,
+        &1_700_000_000u64.to_le_bytes(),
+    )
+    .unwrap();
+    assert_eq!(
+        package_disabled_at(&reader, Status::Disabled),
+        Some(133_444_736_000_000_000)
+    );
+    assert_eq!(package_disabled_at(&reader, Status::Enabled), None);
+    let mut unchanged = [0; 4];
+    reader
+        .read("State", RRF_RT_REG_DWORD, &mut unchanged)
+        .unwrap();
+    assert_eq!(u32::from_le_bytes(unchanged), 1);
+    change_package_state(&fixture.0, 1, true).unwrap();
     let mut value = [0; 4];
     reader.read("State", RRF_RT_REG_DWORD, &mut value).unwrap();
     assert_eq!(u32::from_le_bytes(value), 2);
-    assert!(change_package_state(&fixture.0, Status::Disabled, true).is_err());
-    change_package_state(&fixture.0, Status::Enabled, false).unwrap();
+    assert!(change_package_state(&fixture.0, 1, true).is_err());
+    change_package_state(&fixture.0, 2, false).unwrap();
     reader.read("State", RRF_RT_REG_DWORD, &mut value).unwrap();
     assert_eq!(u32::from_le_bytes(value), 1);
     for locked in [3u32, 4, 99] {
         key.write("State", REG_DWORD, &locked.to_le_bytes())
             .unwrap();
-        assert!(change_package_state(&fixture.0, package_status(locked), true).is_err());
+        assert!(change_package_state(&fixture.0, locked, true).is_err());
         reader.read("State", RRF_RT_REG_DWORD, &mut value).unwrap();
         assert_eq!(u32::from_le_bytes(value), locked);
     }
@@ -36,9 +186,7 @@ fn packaged_startup_changes_are_isolated_and_respect_policy_and_stale_state() {
         .read("UserEnabledStartupOnce", RRF_RT_REG_DWORD, &mut value)
         .unwrap();
     assert_eq!(u32::from_le_bytes(value), 42);
-    assert!(
-        change_package_state(&format!("{}\\Absent", fixture.0), Status::Disabled, true).is_err()
-    );
+    assert!(change_package_state(&format!("{}\\Absent", fixture.0), 0, true).is_err());
     assert!(
         Key::open(
             HKEY_CURRENT_USER,
@@ -108,18 +256,21 @@ fn authorized_diagnostics_replace_access_errors_and_match_current_commands() {
         command: "app.exe --boot".into(),
         path: None,
         status: Status::Enabled,
+        disabled_at: None,
+        package_state: None,
+        package_runtime: None,
         impact: None,
         impact_error: Some(5),
     }];
     diagnostics.apply(&mut entries);
-    assert_eq!(entries[0].impact_title(), "中");
+    assert_eq!(entries[0].impact_level(), Some(2));
     assert_eq!(entries[0].impact_error, None);
     entries[0].command = "app.exe --different".into();
     diagnostics.apply(&mut entries);
     assert!(entries[0].impact.is_none());
-    assert_eq!(entries[0].impact_title(), "未测量");
+    assert_eq!(entries[0].impact_level(), None);
     entries[0].status = Status::Disabled;
-    assert_eq!(entries[0].impact_title(), "无");
+    assert_eq!(entries[0].impact_level(), Some(0));
 }
 
 #[test]
@@ -175,6 +326,9 @@ fn changing_startup_status_keeps_the_registered_command() {
         command: command.into(),
         path: None,
         status: Status::Enabled,
+        disabled_at: None,
+        package_state: None,
+        package_runtime: None,
         impact: None,
         impact_error: None,
     };
@@ -188,12 +342,15 @@ fn changing_startup_status_keeps_the_registered_command() {
     assert_eq!(approved_status(read()), Status::Enabled);
     change_fixture(&entry, false).unwrap();
     assert_eq!(approved_status(read()), Status::Disabled);
+    let approval = Key::open(HKEY_CURRENT_USER, &fixture.approval, KEY_QUERY_VALUE);
+    assert!(approval_details(&approval, &fixture.name).1.is_some());
     let command_key = Key::open(HKEY_CURRENT_USER, &fixture.path, KEY_QUERY_VALUE).unwrap();
     assert_eq!(
         read_command(&command_key, &fixture.name, &mut buffer).unwrap(),
         command
     );
     change_fixture(&entry, true).unwrap();
+    assert_eq!(approval_details(&approval, &fixture.name).1, None);
     assert_eq!(approved_status(read()), Status::Enabled);
 
     encoded[0] = b' ';
@@ -201,5 +358,88 @@ fn changing_startup_status_keeps_the_registered_command() {
     assert_eq!(
         change_fixture(&entry, false).unwrap_err().kind(),
         io::ErrorKind::NotFound
+    );
+}
+
+#[test]
+fn running_matches_the_resolved_shortcut_target_arguments_and_current_session() {
+    use crate::model::Process;
+    let mut entry = Entry {
+        source: Source::UserRun,
+        key: "fixture".into(),
+        name: "Fixture".into(),
+        publisher: None,
+        command: r#""C:\Program Files\App.exe" --mode login"#.into(),
+        path: Some(r"C:\Users\Test\Startup\MyApp.lnk".into()),
+        status: Status::Enabled,
+        disabled_at: None,
+        package_state: None,
+        package_runtime: None,
+        impact: None,
+        impact_error: None,
+    };
+    let mut running_process = Process {
+        name: "App.exe".into(),
+        image: Some(r"C:\Program Files\App.exe".into()),
+        command: Some(entry.command.clone()),
+        session: Some(3),
+        ..Default::default()
+    };
+    assert_eq!(
+        running(&entry, std::slice::from_ref(&running_process), Some(3)),
+        Some(true)
+    );
+    assert_eq!(
+        running(&entry, std::slice::from_ref(&running_process), Some(2)),
+        Some(false)
+    );
+    running_process.command = Some(r#""C:\Program Files\App.exe" --mode manual"#.into());
+    assert_eq!(
+        running(&entry, std::slice::from_ref(&running_process), Some(3)),
+        Some(false)
+    );
+    running_process.command = None;
+    assert_eq!(running(&entry, &[running_process], Some(3)), None);
+    entry.command = "cmd /d".into();
+    entry.path = command_path(&entry.command);
+    let resolved = entry.path.as_ref().unwrap();
+    let matching = Process {
+        name: "cmd.exe".into(),
+        image: Some(resolved.to_string_lossy().into_owned().into()),
+        command: Some(format!(r#""{}" /d"#, resolved.display()).into()),
+        session: Some(1),
+        ..Default::default()
+    };
+    assert_eq!(running(&entry, &[matching], Some(1)), Some(true));
+}
+
+#[test]
+fn packaged_effective_state_can_differ_from_registration_and_preserves_policy() {
+    let kind = Some(targets::TaskKind::FullTrust);
+    let props = runtime::Properties {
+        state: 0,
+        executable: "folder/app.exe".into(),
+    };
+    assert_eq!(
+        package_display_status(2, kind, Ok(None), Some(&props)),
+        Status::Disabled
+    );
+    assert_eq!(
+        package_display_status(2, kind, Ok(None), None),
+        Status::Enabled
+    );
+    assert_eq!(
+        package_display_status(3, kind, Ok(None), Some(&props)),
+        Status::DisabledByPolicy
+    );
+    for (raw, expected) in [(3, Status::DisabledByPolicy), (4, Status::EnabledByPolicy)] {
+        assert_eq!(
+            package_display_status(raw, None, Ok(None), Some(&props)),
+            expected
+        );
+    }
+    assert_eq!(
+        package_display_status(2, kind, Ok(Some(0)), Some(&props)),
+        Status::DisabledByPolicy
     );
 }

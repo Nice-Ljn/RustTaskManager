@@ -1,4 +1,7 @@
+mod edge;
+pub(super) const EDGE_READY: u32 = WM_APP + 17;
 mod presentation;
+mod window_tabs;
 
 use std::fmt::{self, Write};
 use std::ptr::null;
@@ -20,12 +23,29 @@ use crate::win::wide;
 pub(super) use presentation::HEADER_HEIGHT;
 pub(super) use presentation::set_row_height;
 
+fn network_percent(rate: Option<u64>, capacity_bps: Option<u64>) -> Option<Percent> {
+    let bytes = rate?;
+    let capacity = capacity_bps.filter(|&bits| bits != 0 && bits != u64::MAX)?;
+    // Task Manager keeps nonzero activity visible at one decimal place.
+    Some(Percent(if bytes == 0 {
+        0.0
+    } else {
+        (bytes as f64 * 800.0 / capacity as f64).clamp(0.1, 100.0)
+    }))
+}
+
+#[cfg(test)]
+#[path = "../../../tests/task-manager/io-shares.rs"]
+mod io_share_tests;
+
 pub(super) struct View {
+    pub(super) columns: Vec<Column>,
     rows: Vec<Row>,
     applications: Applications,
+    edge: edge::Tracker,
     selected_child: bool,
+    selected_subrow: Option<(ProcessId, std::sync::Arc<str>)>,
     sort: Sort,
-    pub(super) search: String,
     pub(super) grouped: bool,
     collapsed: [bool; 3],
     header_usage: [Option<u8>; Column::ALL.len()],
@@ -37,11 +57,15 @@ pub(super) struct View {
 impl Default for View {
     fn default() -> Self {
         Self {
+            columns: visible_columns(crate::panels::preferences::load_columns(
+                crate::panels::Page::Processes,
+            )),
             rows: Vec::new(),
             applications: Applications::default(),
+            edge: Default::default(),
             selected_child: false,
+            selected_subrow: None,
             sort: Sort::default(),
-            search: String::new(),
             grouped: true,
             collapsed: [false; 3],
             header_usage: [None; Column::ALL.len()],
@@ -52,12 +76,119 @@ impl Default for View {
     }
 }
 
-pub(super) fn initialize(list: HWND, dpi: u32) {
+pub(super) fn leave(app: &App) {
+    let mut state = app.state.borrow_mut();
+    let view = &mut state.processes;
+    view.edge.suspend();
+    for &id in &view.applications.expanded {
+        view.edge.request(id);
+    }
+}
+
+pub(super) const CHOOSE_COLUMNS: u16 = 410;
+const FIRST_COLUMN: u16 = 420;
+
+fn visible_columns(mask: u64) -> Vec<Column> {
+    Column::ALL
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, c)| (i == 0 || ((i < 9) ^ (mask & (1 << i) != 0))).then_some(c))
+        .collect()
+}
+
+pub(super) fn choose_columns(app: &App, x: i32, y: i32) {
+    let entries = {
+        let state = app.state.borrow();
+        Column::ALL
+            .into_iter()
+            .enumerate()
+            .skip(1)
+            .map(|(i, c)| {
+                (
+                    FIRST_COLUMN + i as u16,
+                    c.title(),
+                    checked(state.processes.columns.contains(&c)),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    app.menu(&entries, x, y, TPM_LEFTALIGN);
+}
+
+pub(super) fn column_command(app: &App, id: u16) -> bool {
+    if app.state.borrow().page != crate::panels::Page::Processes {
+        return false;
+    }
+    if id == CHOOSE_COLUMNS {
+        let mut point = POINT::default();
+        unsafe { GetCursorPos(&mut point) };
+        choose_columns(app, point.x, point.y);
+        return true;
+    }
+    let Some(i) = id
+        .checked_sub(FIRST_COLUMN)
+        .map(usize::from)
+        .filter(|i| (1..Column::ALL.len()).contains(i))
+    else {
+        return false;
+    };
+    let mask = {
+        let state = app.state.borrow();
+        Column::ALL.iter().enumerate().fold(0u64, |bits, (i, c)| {
+            bits | (u64::from((i < 9) ^ state.processes.columns.contains(c)) << i)
+        })
+    } ^ (1 << i);
+    if let Err(error) =
+        crate::panels::preferences::save_columns(crate::panels::Page::Processes, mask)
+    {
+        crate::win::message(
+            app.window.get(),
+            &crate::local_format!(
+                "无法保存列设置：{error}",
+                "無法保存列設定：{error}",
+                "Could not save column settings: {error}"
+            ),
+            true,
+        );
+        return true;
+    }
+    configure_columns(app, mask);
+    true
+}
+
+pub(super) fn configure_columns(app: &App, mask: u64) {
+    let columns = visible_columns(mask);
+    let sort = {
+        let mut state = app.state.borrow_mut();
+        if !columns.contains(&state.processes.sort.column) {
+            state.processes.sort = Sort::default();
+        }
+        state.processes.columns = columns.clone();
+        state.processes.header_usage.fill(None);
+        state.processes.sort
+    };
+    let list = app.controls.get().unwrap().list;
+    setup_columns(list, app.dpi(), &columns, sort);
+    update_headers(app);
+    refresh(app, selection(app).map(|p| p.id), false);
+}
+
+pub(super) fn initialize(list: HWND, dpi: u32, columns: &[Column]) {
     let style = LVS_EX_FULLROWSELECT | LVS_EX_LABELTIP | LVS_EX_HEADERDRAGDROP;
     send(list, LVM_SETEXTENDEDLISTVIEWSTYLE, 0, style as LPARAM);
     send(list, LVM_SETUNICODEFORMAT, 1, 0);
     presentation::install(list);
-    for (index, column) in Column::ALL.into_iter().enumerate() {
+    setup_columns(list, dpi, columns, Sort::default());
+}
+
+fn setup_columns(list: HWND, dpi: u32, columns: &[Column], sort: Sort) {
+    let header = send(list, LVM_GETHEADER, 0, 0) as HWND;
+    while send(header, HDM_GETITEMCOUNT, 0, 0) > 0 {
+        if send(list, LVM_DELETECOLUMN, 0, 0) == 0 {
+            break;
+        }
+    }
+    for (index, &column) in columns.iter().enumerate() {
         let mut title = wide(column.title());
         let format = presentation::column_format(column);
         let item = LVCOLUMNW {
@@ -75,11 +206,12 @@ pub(super) fn initialize(list: HWND, dpi: u32) {
             (&item as *const LVCOLUMNW) as LPARAM,
         );
     }
-    sort_arrow(list, Sort::default());
+    sort_arrow(list, sort, columns);
 }
 
 pub(super) fn resize_columns(list: HWND, previous_dpi: u32, dpi: u32) {
-    for index in 0..Column::ALL.len() {
+    let header = send(list, LVM_GETHEADER, 0, 0) as HWND;
+    for index in 0..send(header, HDM_GETITEMCOUNT, 0, 0).max(0) as usize {
         let width = send(list, LVM_GETCOLUMNWIDTH, index, 0);
         send(
             list,
@@ -90,9 +222,9 @@ pub(super) fn resize_columns(list: HWND, previous_dpi: u32, dpi: u32) {
     }
 }
 
-fn sort_arrow(list: HWND, sort: Sort) {
+fn sort_arrow(list: HWND, sort: Sort, columns: &[Column]) {
     let header = send(list, LVM_GETHEADER, 0, 0) as HWND;
-    for (index, column) in Column::ALL.into_iter().enumerate() {
+    for (index, &column) in columns.iter().enumerate() {
         let mut item = HDITEMW {
             mask: HDI_FORMAT,
             ..Default::default()
@@ -137,7 +269,7 @@ pub(super) fn selection(app: &App) -> Option<Process> {
     match *state.processes.rows.get(index)? {
         Row::Process(index) | Row::Child(index) => state.snapshot.processes.get(index).cloned(),
         Row::Application(index) => Some(state.processes.applications.items[index].summary.clone()),
-        Row::Group(..) => None,
+        Row::Group(..) | Row::Service(..) | Row::BrowserTask(..) => None,
     }
 }
 
@@ -191,16 +323,43 @@ pub(super) fn refresh(app: &App, selected: Option<ProcessId>, reveal: bool) {
         view.applications.rebuild(
             &mut view.rows,
             processes,
-            view.sort,
-            &view.search,
+            Sort {
+                disk_percent: view.disk_percent,
+                ..view.sort
+            },
+            state.search.trim(),
             view.grouped,
             &view.collapsed,
         );
+        if state.page == crate::panels::Page::Processes {
+            view.edge
+                .refresh(app.window.get(), &view.applications, processes);
+            view.edge.shared_rows(&mut view.rows, processes);
+        }
         let index = view.rows.iter().position(|row| match *row {
             Row::Process(index) => selected == Some(processes[index].id),
             Row::Child(index) => view.selected_child && selected == Some(processes[index].id),
             Row::Application(index) => {
                 !view.selected_child && selected == Some(view.applications.items[index].summary.id)
+            }
+            Row::Service(host, i) => {
+                previous.is_some()
+                    && selected.is_none()
+                    && view.selected_subrow.as_ref().is_some_and(|(id, name)| {
+                        *id == processes[host].id && *name == processes[host].services[i].name
+                    })
+            }
+            Row::BrowserTask(host, task) => {
+                previous.is_some()
+                    && selected.is_none()
+                    && view.selected_subrow.as_ref().is_some_and(|(id, name)| {
+                        *id == processes[host].id
+                            && view
+                                .edge
+                                .names(*id)
+                                .get(task)
+                                .is_some_and(|title| title == name.as_ref())
+                    })
             }
             Row::Group(group, _) => selected.is_none() && selected_group == Some(group),
         });
@@ -240,11 +399,19 @@ pub(super) fn update_headers(app: &App) {
     let (usage, previous) = {
         let mut state = app.state.borrow_mut();
         let usage = Column::ALL.map(|column| {
+            if matches!(column, Column::Disk | Column::Network) {
+                return (if column == Column::Disk {
+                    state.snapshot.disk_busy
+                } else {
+                    state.snapshot.network_busy
+                })
+                .map(|v| v.round().clamp(0.0, 100.0) as u8);
+            }
             let kind = match column {
                 Column::Cpu => DeviceKind::Cpu,
                 Column::Memory => DeviceKind::Memory,
-                Column::Disk => DeviceKind::Disk,
                 Column::Gpu => DeviceKind::Gpu,
+                Column::Npu => DeviceKind::Npu,
                 _ => return None,
             };
             state
@@ -259,13 +426,14 @@ pub(super) fn update_headers(app: &App) {
         let previous = std::mem::replace(&mut state.processes.header_usage, usage);
         (usage, previous)
     };
-    for (index, column) in Column::ALL.into_iter().enumerate() {
-        if usage[index] == previous[index] {
+    let columns = app.state.borrow().processes.columns.clone();
+    for (index, column) in columns.into_iter().enumerate() {
+        if usage[column as usize] == previous[column as usize] {
             continue;
         }
         let name = column.title();
-        let title =
-            usage[index].map_or_else(|| name.to_owned(), |value| format!("{name} {value}%"));
+        let title = usage[column as usize]
+            .map_or_else(|| name.to_owned(), |value| format!("{name} {value}%"));
         let mut text = wide(&title);
         let item = LVCOLUMNW {
             mask: LVCF_TEXT,
@@ -296,18 +464,18 @@ pub(super) fn notify(app: &App, code: u32, param: LPARAM) -> LRESULT {
         }
         LVN_COLUMNCLICK => {
             let notice = unsafe { &*(param as *const NMLISTVIEW) };
-            if let Some(column) = usize::try_from(notice.iSubItem)
+            let clicked = usize::try_from(notice.iSubItem)
                 .ok()
-                .and_then(|index| Column::ALL.get(index))
-            {
+                .and_then(|index| app.state.borrow().processes.columns.get(index).copied());
+            if let Some(column) = clicked {
                 let selected = selection(app).map(|process| process.id);
                 let sort = {
                     let mut state = app.state.borrow_mut();
-                    state.processes.sort.click(*column);
+                    state.processes.sort.click(column);
                     state.processes.sort
                 };
                 if let Some(c) = app.controls.get() {
-                    sort_arrow(c.list, sort);
+                    sort_arrow(c.list, sort, &app.state.borrow().processes.columns);
                 }
                 refresh(app, selected, true);
             }
@@ -316,8 +484,26 @@ pub(super) fn notify(app: &App, code: u32, param: LPARAM) -> LRESULT {
             if let Some(index) = selected_index(app.controls.get().unwrap().list)
                 && let Ok(mut state) = app.state.try_borrow_mut()
             {
-                state.processes.selected_child =
-                    matches!(state.processes.rows.get(index), Some(Row::Child(_)));
+                let row = state.processes.rows.get(index).copied();
+                state.processes.selected_child = matches!(row, Some(Row::Child(_)));
+                state.processes.selected_subrow = match row {
+                    Some(Row::BrowserTask(host, task)) => {
+                        state.snapshot.processes.get(host).and_then(|p| {
+                            state
+                                .processes
+                                .edge
+                                .names(p.id)
+                                .get(task)
+                                .map(|title| (p.id, title.as_str().into()))
+                        })
+                    }
+                    Some(Row::Service(host, service)) => state
+                        .snapshot
+                        .processes
+                        .get(host)
+                        .and_then(|p| p.services.get(service).map(|s| (p.id, s.name.clone()))),
+                    _ => None,
+                };
             }
             app.button_state();
         }
@@ -352,6 +538,16 @@ pub(super) fn notify(app: &App, code: u32, param: LPARAM) -> LRESULT {
                                     let id = state.processes.applications.items[*index].summary.id;
                                     state.processes.applications.expanded.contains(&id) != expanded
                                 }
+                                Some(Row::Process(i))
+                                    if !state.snapshot.processes[*i].services.is_empty() =>
+                                {
+                                    state
+                                        .processes
+                                        .applications
+                                        .expanded
+                                        .contains(&state.snapshot.processes[*i].id)
+                                        != expanded
+                                }
                                 _ => false,
                             }
                         };
@@ -372,7 +568,13 @@ fn on_expander(app: &App, row: usize, x: i32) -> bool {
     let current = app.state.borrow().processes.rows.get(row).copied();
     match current {
         Some(Row::Group(..)) => (0..scale(28, app.dpi())).contains(&x),
-        Some(Row::Application(_)) => {
+        Some(Row::Application(_)) | Some(Row::Process(_))
+            if {
+                let s = app.state.borrow();
+                matches!(current, Some(Row::Application(_)))
+                    || matches!(current, Some(Row::Process(i)) if !s.snapshot.processes[i].services.is_empty())
+            } =>
+        {
             let mut label = RECT {
                 left: LVIR_LABEL as i32,
                 ..RECT::default()
@@ -391,12 +593,34 @@ fn on_expander(app: &App, row: usize, x: i32) -> bool {
     }
 }
 
+fn subrow_target(app: &App, row: usize) -> Option<(crate::panels::Page, String)> {
+    let state = app.state.borrow();
+    match *state.processes.rows.get(row)? {
+        Row::Service(host, i) => Some((
+            crate::panels::Page::Services,
+            state
+                .snapshot
+                .processes
+                .get(host)?
+                .services
+                .get(i)?
+                .name
+                .to_string(),
+        )),
+        Row::BrowserTask(host, _) => Some((
+            crate::panels::Page::Details,
+            state.snapshot.processes.get(host)?.id.pid.to_string(),
+        )),
+        _ => None,
+    }
+}
+
 fn activate(app: &App, row: usize) {
     let current = app.state.borrow().processes.rows.get(row).copied();
     match current {
         Some(Row::Group(group, _)) => {
             let mut state = app.state.borrow_mut();
-            if !state.processes.search.is_empty() {
+            if !state.search.trim().is_empty() {
                 return;
             }
             let collapsed = &mut state.processes.collapsed[group as usize];
@@ -406,15 +630,30 @@ fn activate(app: &App, row: usize) {
         }
         Some(Row::Application(index)) => {
             let mut state = app.state.borrow_mut();
-            if !state.processes.search.is_empty() {
+            if !state.search.trim().is_empty() {
                 return;
             }
             let id = state.processes.applications.items[index].summary.id;
             if !state.processes.applications.expanded.remove(&id) {
                 state.processes.applications.expanded.insert(id);
+                state.processes.edge.request(id);
             }
             drop(state);
             refresh(app, Some(id), false);
+        }
+        Some(Row::Process(i)) if !app.state.borrow().snapshot.processes[i].services.is_empty() => {
+            let mut state = app.state.borrow_mut();
+            let id = state.snapshot.processes[i].id;
+            if !state.processes.applications.expanded.remove(&id) {
+                state.processes.applications.expanded.insert(id);
+            }
+            drop(state);
+            refresh(app, Some(id), false);
+        }
+        Some(Row::Service(..) | Row::BrowserTask(..)) => {
+            if let Some((page, query)) = subrow_target(app, row) {
+                app.jump_filter(page, query);
+            }
         }
         Some(Row::Process(_) | Row::Child(_))
             if selection(app).is_some_and(|item| item.window != 0) =>
@@ -427,16 +666,27 @@ fn activate(app: &App, row: usize) {
 
 pub(super) fn expand_all(app: &App, expanded: bool) {
     let selected = selection(app).map(|process| process.id);
-    let mut state = app.state.borrow_mut();
-    let view = &mut state.processes;
-    view.collapsed = [!expanded; 3];
-    view.applications.expanded.clear();
-    if expanded {
-        view.applications
-            .expanded
-            .extend(view.applications.items.iter().map(|app| app.summary.id));
+    {
+        let mut state = app.state.borrow_mut();
+        let state = &mut *state;
+        let view = &mut state.processes;
+        view.collapsed = [!expanded; 3];
+        view.applications.expanded.clear();
+        if expanded {
+            view.applications.expanded.extend(
+                state
+                    .snapshot
+                    .processes
+                    .iter()
+                    .filter(|p| !p.services.is_empty())
+                    .map(|p| p.id),
+            );
+            for item in &view.applications.items {
+                view.applications.expanded.insert(item.summary.id);
+                view.edge.request(item.summary.id);
+            }
+        }
     }
-    drop(state);
     refresh(app, selected, false);
 }
 
@@ -453,16 +703,41 @@ fn display(app: &App, item: &mut LVITEMW) {
     let Some(row) = state.processes.rows.get(item.iItem as usize) else {
         return;
     };
-    let Some(column) = Column::ALL.get(item.iSubItem as usize) else {
+    let Some(column) = state.processes.columns.get(item.iSubItem as usize) else {
         return;
     };
     let process = match *row {
         Row::Group(group, count) => {
             if *column == Column::Name {
                 let closed =
-                    state.processes.search.is_empty() && state.processes.collapsed[group as usize];
+                    state.search.trim().is_empty() && state.processes.collapsed[group as usize];
                 let arrow = if closed { "▸" } else { "▾" };
                 let _ = write!(cell, "{arrow}  {} ({count})", group.title());
+            }
+            return;
+        }
+        Row::BrowserTask(host, index) => {
+            let process = &state.snapshot.processes[host];
+            match column {
+                Column::Name => {
+                    if let Some(title) = state.processes.edge.names(process.id).get(index) {
+                        let _ = write!(cell, "        {title}");
+                    }
+                }
+                Column::Pid => {
+                    let _ = write!(cell, "{}", process.id.pid);
+                }
+                _ => {}
+            }
+            return;
+        }
+        Row::Service(host, index) => {
+            if *column == Column::Name {
+                let _ = write!(
+                    cell,
+                    "    {}",
+                    state.snapshot.processes[host].services[index].display
+                );
             }
             return;
         }
@@ -475,9 +750,27 @@ fn display(app: &App, item: &mut LVITEMW) {
                 let application = &state.processes.applications.items[index];
                 let _ = write!(cell, "{} ({})", process.label(), application.members.len());
             }
-            Row::Child(_) => {
-                let _ = write!(cell, "   {}", process.label());
-            }
+            Row::Child(_) => match state.processes.edge.names(process.id) {
+                [name] => {
+                    let _ = write!(cell, "   {name}");
+                }
+                [] => {
+                    let _ = write!(
+                        cell,
+                        "   {}",
+                        edge::role(process).unwrap_or_else(|| process.label())
+                    );
+                }
+                names => {
+                    let _ = crate::local_write!(
+                        cell,
+                        "   共用进程（{} 项任务）",
+                        "   共用處理程序（{} 項工作）",
+                        "   Shared process ({} tasks)",
+                        names.len()
+                    );
+                }
+            },
             _ => {
                 let _ = cell.write_str(process.label());
             }
@@ -489,11 +782,11 @@ fn display(app: &App, item: &mut LVITEMW) {
         }
         Column::Status => {
             let status = if process.hung {
-                "未响应"
+                crate::i18n::text("未响应")
             } else if process.suspended == Some(true) {
-                "已挂起"
+                crate::i18n::text("已挂起")
             } else if process.efficient == Some(true) {
-                "效率模式"
+                crate::i18n::text("效率模式")
             } else {
                 ""
             };
@@ -511,35 +804,30 @@ fn display(app: &App, item: &mut LVITEMW) {
         }
         Column::Memory => metric(&mut cell, process.memory.map(|value| Size(value as f64))),
         Column::Disk if state.processes.disk_percent => {
-            let total: u64 = state.snapshot.processes.iter().filter_map(|p| p.disk).sum();
-            metric(
-                &mut cell,
-                process
-                    .disk
-                    .and_then(|value| percent(value, total))
-                    .map(Percent),
-            );
+            metric(&mut cell, process.disk_activity.map(DiskPercent));
         }
         Column::Disk => metric(&mut cell, process.disk.map(|value| Transfer(value as f64))),
         Column::Network if state.processes.network_percent => {
-            let total: u64 = state
-                .snapshot
-                .processes
-                .iter()
-                .filter_map(|p| p.network)
-                .sum();
             metric(
                 &mut cell,
-                process
-                    .network
-                    .and_then(|value| percent(value, total))
-                    .map(Percent),
+                network_percent(process.network, state.snapshot.network_capacity_bps),
             );
         }
         Column::Network => metric(
             &mut cell,
             process.network.map(|value| Network(value as f64)),
         ),
+        Column::Kind => metric(&mut cell, Some(process.group.title())),
+        Column::Publisher => metric(&mut cell, process.publisher.as_deref()),
+        Column::ImageName => metric(&mut cell, Some(&process.name)),
+        Column::Command => metric(&mut cell, process.command.as_deref()),
+        Column::Power => metric(&mut cell, process.power.map(crate::model::power::label)),
+        Column::PowerTrend => metric(
+            &mut cell,
+            process.power_trend.map(crate::model::power::label),
+        ),
+        Column::Npu => metric(&mut cell, process.npu.map(Percent)),
+        Column::NpuEngine => metric(&mut cell, process.npu_engine.as_deref()),
         Column::Gpu => metric(&mut cell, process.gpu.map(Percent)),
         Column::Engine => {
             let _ = cell.write_str(process.gpu_engine.as_deref().unwrap_or("—"));
@@ -609,7 +897,7 @@ pub(super) struct Transfer(pub f64);
 
 impl fmt::Display for Transfer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}/秒", Size(self.0))
+        crate::local_write!(f, "{}/秒", "{}/秒", "{}/s", Size(self.0))
     }
 }
 
@@ -628,12 +916,57 @@ impl fmt::Display for Network {
     }
 }
 
+struct DiskPercent(f64);
+
+impl fmt::Display for DiskPercent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.0 == 0.0 {
+            f.write_str("0%")
+        } else {
+            Percent(self.0.max(0.1)).fmt(f)
+        }
+    }
+}
+
 pub(super) struct Percent(pub f64);
 
 impl fmt::Display for Percent {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{:.1}%", self.0)
     }
+}
+
+const FRONT: u16 = 390;
+const MINIMIZE: u16 = 391;
+const MAXIMIZE: u16 = 392;
+
+fn window_actions() -> [(u16, &'static str); 4] {
+    [
+        (SWITCH, crate::i18n::text("切换到窗口")),
+        (FRONT, crate::i18n::text("前置")),
+        (MINIMIZE, crate::i18n::text("最小化")),
+        (MAXIMIZE, crate::i18n::text("最大化")),
+    ]
+}
+
+fn change_window(app: &App, id: crate::model::ProcessId, hwnd: isize, command: u16) {
+    use crate::actions::WindowAction;
+    let action = match command {
+        SWITCH => WindowAction::Switch,
+        FRONT => WindowAction::Front,
+        MINIMIZE => WindowAction::Minimize,
+        MAXIMIZE => WindowAction::Maximize,
+        _ => return,
+    };
+    app.run_job(move |_| {
+        crate::actions::window_action(id, hwnd as HWND, action).map(|()| {
+            if command == SWITCH {
+                super::Effect::Switched
+            } else {
+                super::Effect::None
+            }
+        })
+    });
 }
 
 pub(super) fn context(app: &App, (mut x, mut y): (i32, i32)) {
@@ -664,6 +997,25 @@ pub(super) fn context(app: &App, (mut x, mut y): (i32, i32)) {
             return;
         }
     }
+    if let Some((page, query)) = selected_index(list).and_then(|row| subrow_target(app, row)) {
+        let entry = if page == crate::panels::Page::Services {
+            (
+                super::tables::GOTO_SERVICES,
+                crate::i18n::text("转到服务"),
+                0,
+            )
+        } else {
+            (
+                super::tables::GOTO_DETAILS,
+                crate::i18n::text("转到详细信息"),
+                0,
+            )
+        };
+        if app.menu_choice(&[entry], x, y, TPM_LEFTALIGN).is_some() {
+            app.jump_filter(page, query);
+        }
+        return;
+    }
     let Some(item) = selection(app) else { return };
     let enabled = app.job.borrow().is_none() && item.id.started != 0;
     let disabled = if enabled { 0 } else { MF_GRAYED };
@@ -678,57 +1030,156 @@ pub(super) fn context(app: &App, (mut x, mut y): (i32, i32)) {
     } else {
         disabled
     };
-    app.menu(
-        &[
-            (SWITCH, "切换到窗口", is_window),
-            (
-                if item.desktop_shell {
-                    super::RESTART_EXPLORER
-                } else {
-                    END
-                },
-                if item.desktop_shell {
-                    "重新启动"
-                } else {
-                    "结束任务\tDelete"
-                },
-                disabled,
-            ),
-            (
-                EFFICIENCY,
-                "效率模式",
-                individual | checked(item.efficient == Some(true)),
-            ),
-            (DUMP, "创建内存转储文件…", disabled),
-            (0, "", MF_SEPARATOR),
-            (LOCATION, "打开文件所在的位置", disabled),
-            (
-                ONLINE,
-                "联机搜索",
-                if app.job.borrow().is_none() {
-                    0
-                } else {
-                    MF_GRAYED
-                },
-            ),
-            (PROPERTIES, "属性", disabled),
-            (super::tables::GOTO_DETAILS, "转到详细信息", 0),
-            (super::tables::GOTO_SERVICES, "转到服务", 0),
-            (0, "", MF_SEPARATOR),
-            (NORMS, "内存列显示百分比", checked(memory_percent)),
-            (
-                DISK_PERCENT,
-                "磁盘列显示百分比",
-                checked(app.state.borrow().processes.disk_percent),
-            ),
-            (
-                NETWORK_PERCENT,
-                "网络列显示百分比",
-                checked(app.state.borrow().processes.network_percent),
-            ),
-        ],
-        x,
-        y,
-        TPM_LEFTALIGN,
-    );
+    let members = selected_members(app);
+    let state = app.state.borrow();
+    let windows: Vec<_> = state
+        .snapshot
+        .processes
+        .iter()
+        .filter(|p| {
+            members
+                .as_ref()
+                .map_or(p.id == item.id, |m| m.contains(&p.id))
+        })
+        .flat_map(|p| {
+            p.windows.iter().map(move |(h, title)| {
+                (
+                    p.id,
+                    *h,
+                    title.replace('&', "&&").replace(['\r', '\n', '\t'], " "),
+                )
+            })
+        })
+        .take((usize::from(u16::MAX) - usize::from(WINDOW_FIRST)) / 4)
+        .collect();
+    drop(state);
+    let mut entries = vec![
+        (SWITCH, crate::i18n::text("切换到窗口"), is_window),
+        (FRONT, crate::i18n::text("前置"), is_window),
+        (MINIMIZE, crate::i18n::text("最小化"), is_window),
+        (MAXIMIZE, crate::i18n::text("最大化"), is_window),
+        (
+            super::DEBUG,
+            crate::i18n::text("调试"),
+            if enabled && item.id.pid > 4 && crate::actions::debugger::registered(item.id) {
+                0
+            } else {
+                MF_GRAYED
+            },
+        ),
+        (
+            if item.desktop_shell {
+                super::RESTART_EXPLORER
+            } else {
+                END
+            },
+            if item.desktop_shell {
+                crate::i18n::text("重新启动")
+            } else {
+                crate::i18n::text("结束任务\tDelete")
+            },
+            disabled,
+        ),
+        (
+            EFFICIENCY,
+            crate::i18n::text("效率模式"),
+            individual | checked(item.efficient == Some(true)),
+        ),
+        (DUMP, crate::i18n::text("创建内存转储文件…"), disabled),
+        (0, "", MF_SEPARATOR),
+        (LOCATION, crate::i18n::text("打开文件所在的位置"), disabled),
+        (
+            ONLINE,
+            crate::i18n::text("联机搜索"),
+            if app.job.borrow().is_none() {
+                0
+            } else {
+                MF_GRAYED
+            },
+        ),
+        (PROPERTIES, crate::i18n::text("属性"), disabled),
+        (
+            super::tables::GOTO_DETAILS,
+            crate::i18n::text("转到详细信息"),
+            0,
+        ),
+        (
+            super::tables::GOTO_SERVICES,
+            crate::i18n::text("转到服务"),
+            0,
+        ),
+        (0, "", MF_SEPARATOR),
+        (
+            NORMS,
+            crate::i18n::text("内存列显示百分比"),
+            checked(memory_percent),
+        ),
+        (
+            DISK_PERCENT,
+            crate::i18n::text("磁盘：显示百分比"),
+            checked(app.state.borrow().processes.disk_percent),
+        ),
+        (
+            NETWORK_PERCENT,
+            crate::i18n::text("网络列显示带宽百分比"),
+            checked(app.state.borrow().processes.network_percent),
+        ),
+    ];
+    const WINDOW_FIRST: u16 = 1000;
+    const WINDOW_TABS: u16 = 999;
+    if !windows.is_empty() {
+        entries.push((0, "", MF_SEPARATOR));
+        entries.push((
+            WINDOW_TABS,
+            crate::i18n::text("查看代表窗口的标签页…"),
+            is_window,
+        ));
+    }
+    let actions = window_actions();
+    let choice = app.menu_with_submenus(&entries, x, y, TPM_LEFTALIGN, |menu| {
+        for (i, (_, _, title)) in windows.iter().enumerate() {
+            let sub = unsafe { CreatePopupMenu() };
+            if sub.is_null() {
+                continue;
+            }
+            for (j, (_, label)) in actions.iter().enumerate() {
+                unsafe {
+                    AppendMenuW(
+                        sub,
+                        MF_STRING,
+                        usize::from(WINDOW_FIRST) + actions.len() * i + j,
+                        wide(label).as_ptr(),
+                    )
+                };
+            }
+            if unsafe {
+                AppendMenuW(
+                    menu,
+                    MF_POPUP | disabled,
+                    sub as usize,
+                    wide(title).as_ptr(),
+                )
+            } == 0
+            {
+                unsafe { DestroyMenu(sub) };
+            }
+        }
+    });
+    if let Some(command) = choice {
+        if let Some(n) = command.checked_sub(WINDOW_FIRST).map(usize::from)
+            && let Some(&(id, hwnd, _)) = windows.get(n / actions.len())
+        {
+            change_window(app, id, hwnd, actions[n % actions.len()].0);
+        } else if matches!(command, FRONT | MINIMIZE | MAXIMIZE) {
+            change_window(app, item.id, item.window, command);
+        } else if command == WINDOW_TABS {
+            let (id, hwnd) = (item.id, item.window);
+            app.run_com_job(
+                windows_sys::Win32::System::Com::COINIT_MULTITHREADED as u32,
+                move |_| window_tabs::report(id, hwnd).map(super::Effect::WindowTabs),
+            );
+        } else {
+            app.command(command, 0);
+        }
+    }
 }

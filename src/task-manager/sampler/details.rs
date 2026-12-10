@@ -103,6 +103,8 @@ pub(super) fn read(process: HANDLE, owner: Option<Arc<str>>) -> Metrics {
         commit: memory_ok.then_some(memory.PrivateUsage as u64),
         architecture,
         extended: ProcessDetails {
+            package: package_name(process),
+            shadow_stack: shadow_stack(process),
             working_set: memory_ok.then_some(memory.WorkingSetSize as u64),
             private_working_set: extended_memory_ok.then_some(memory.PrivateWorkingSetSize as u64),
             shared_working_set: extended_memory_ok
@@ -135,6 +137,71 @@ pub(super) fn read(process: HANDLE, owner: Option<Arc<str>>) -> Metrics {
     }
 }
 
+// The compatibility provider returns an owned local copy of the process's effective
+// switch context. Query it once per identity, including for 32-bit processes.
+pub(super) fn os_context(handle: HANDLE) -> Option<&'static str> {
+    if !cfg!(target_arch = "x86_64") {
+        return None;
+    }
+    use std::sync::OnceLock;
+    use windows_sys::Win32::System::{
+        Memory::{GetProcessHeap, HeapSize},
+        Threading::*,
+    };
+    type Read = unsafe extern "system" fn(HANDLE, *mut *mut std::ffi::c_void, u32) -> u32;
+    type Free = unsafe extern "system" fn(*mut std::ffi::c_void);
+    static LIB: OnceLock<Option<crate::win::SystemLibrary>> = OnceLock::new();
+    let lib = LIB
+        .get_or_init(|| {
+            crate::win::SystemLibrary::load(windows_sys::w!("api-ms-win-core-appcompat-l1-1-1.dll"))
+        })
+        .as_ref()?;
+    let read: Read =
+        unsafe { std::mem::transmute(lib.symbol(c"BaseReadAppCompatDataForProcess")?) };
+    let free: Free =
+        unsafe { std::mem::transmute(lib.symbol(c"BaseFreeAppCompatDataForProcess")?) };
+    let process = owned(unsafe {
+        OpenProcess(
+            PROCESS_QUERY_INFORMATION | PROCESS_VM_READ,
+            0,
+            GetProcessId(handle),
+        )
+    })
+    .ok()?;
+    let mut data = null_mut();
+    let result = unsafe { read(process.as_raw_handle(), &mut data, 0) };
+    if data.is_null() {
+        return None;
+    }
+    let id = if result == 0 {
+        let size = unsafe { HeapSize(GetProcessHeap(), 0, data) };
+        // Windows 11 x64 packed appcompat data, SWITCH_CONTEXT effective OS GUID.
+        (size != usize::MAX && size >= 0x820).then(|| unsafe {
+            data.cast::<u8>()
+                .add(0x810)
+                .cast::<windows_sys::core::GUID>()
+                .read_unaligned()
+        })
+    } else {
+        None
+    };
+    unsafe { free(data) };
+    os_context_name(id?)
+}
+
+fn os_context_name(id: windows_sys::core::GUID) -> Option<&'static str> {
+    let guid = windows::core::GUID::from_values(id.data1, id.data2, id.data3, id.data4).to_u128();
+    Some(match guid {
+        0x8e0f7a12_bfb3_4fe8_b9a5_48fd50a15a9a => "Windows 10",
+        0x1f676c76_80e1_4239_95bb_83d0f6d0da78 => "Windows 8.1",
+        0x4a2f28e3_53b9_4441_ba9c_d69d4a4a6e38 => "Windows 8",
+        0x35138b9a_5d96_4fbd_8e2d_a2440225f93a => "Windows 7",
+        0xe2011457_1546_43c5_a5fe_008deee3d3f0 => "Windows Vista",
+        0xbeb1b341_6837_4c83_8366_2b451e7ce69b => "Windows XP",
+        _ => return None,
+    })
+}
+
 pub(super) fn working_set_delta(current: Option<u64>, previous: Option<u64>) -> Option<i64> {
     let delta = i128::from(current?) - i128::from(previous?);
     i64::try_from(delta).ok()
@@ -157,6 +224,33 @@ fn dep(process: HANDLE) -> Option<bool> {
         .then_some(unsafe { policy.Anonymous.Flags } & 1 != 0)
 }
 
+fn package_name(process: HANDLE) -> Option<Arc<str>> {
+    use windows_sys::Win32::Storage::Packaging::Appx::{
+        GetPackageFullName, PACKAGE_FULL_NAME_MAX_LENGTH,
+    };
+    let mut name = [0; PACKAGE_FULL_NAME_MAX_LENGTH as usize + 1];
+    let mut len = name.len() as u32;
+    (unsafe { GetPackageFullName(process, &mut len, name.as_mut_ptr()) } == 0)
+        .then(|| Arc::from(from_wide(&name)))
+}
+
+fn shadow_stack(process: HANDLE) -> Option<bool> {
+    use windows_sys::Win32::System::{
+        SystemServices::PROCESS_MITIGATION_USER_SHADOW_STACK_POLICY,
+        Threading::{GetProcessMitigationPolicy, ProcessUserShadowStackPolicy},
+    };
+    let mut policy = PROCESS_MITIGATION_USER_SHADOW_STACK_POLICY::default();
+    (unsafe {
+        GetProcessMitigationPolicy(
+            process,
+            ProcessUserShadowStackPolicy,
+            (&mut policy as *mut PROCESS_MITIGATION_USER_SHADOW_STACK_POLICY).cast(),
+            size_of_val(&policy),
+        )
+    } != 0)
+        .then_some(unsafe { policy.Anonymous.Flags } & 1 != 0)
+}
+
 fn protection(process: HANDLE) -> Option<&'static str> {
     use windows_sys::Win32::System::Threading::*;
     let mut info = PROCESS_PROTECTION_LEVEL_INFORMATION::default();
@@ -172,16 +266,16 @@ fn protection(process: HANDLE) -> Option<&'static str> {
         return None;
     }
     Some(match info.ProtectionLevel {
-        PROTECTION_LEVEL_NONE => "无",
-        PROTECTION_LEVEL_WINTCB_LIGHT => "WinTcb (轻量)",
+        PROTECTION_LEVEL_NONE => crate::i18n::text("无"),
+        PROTECTION_LEVEL_WINTCB_LIGHT => crate::i18n::text("WinTcb (轻量)"),
         PROTECTION_LEVEL_WINDOWS => "Windows",
-        PROTECTION_LEVEL_WINDOWS_LIGHT => "Windows (轻量)",
-        PROTECTION_LEVEL_ANTIMALWARE_LIGHT => "反恶意软件 (轻量)",
-        PROTECTION_LEVEL_LSA_LIGHT => "LSA (轻量)",
+        PROTECTION_LEVEL_WINDOWS_LIGHT => crate::i18n::text("Windows (轻量)"),
+        PROTECTION_LEVEL_ANTIMALWARE_LIGHT => crate::i18n::text("反恶意软件 (轻量)"),
+        PROTECTION_LEVEL_LSA_LIGHT => crate::i18n::text("LSA (轻量)"),
         PROTECTION_LEVEL_WINTCB => "WinTcb",
-        PROTECTION_LEVEL_CODEGEN_LIGHT => "CodeGen (轻量)",
+        PROTECTION_LEVEL_CODEGEN_LIGHT => crate::i18n::text("CodeGen (轻量)"),
         PROTECTION_LEVEL_AUTHENTICODE => "Authenticode",
-        PROTECTION_LEVEL_PPL_APP => "应用 (轻量)",
+        PROTECTION_LEVEL_PPL_APP => crate::i18n::text("应用 (轻量)"),
         _ => return None,
     })
 }
@@ -193,9 +287,9 @@ fn dpi_awareness(process: HANDLE) -> Option<&'static str> {
         return None;
     }
     Some(match awareness {
-        PROCESS_DPI_UNAWARE => "不感知",
-        PROCESS_SYSTEM_DPI_AWARE => "系统",
-        PROCESS_PER_MONITOR_DPI_AWARE => "每显示器",
+        PROCESS_DPI_UNAWARE => crate::i18n::text("不感知"),
+        PROCESS_SYSTEM_DPI_AWARE => crate::i18n::text("系统"),
+        PROCESS_PER_MONITOR_DPI_AWARE => crate::i18n::text("每显示器"),
         _ => return None,
     })
 }

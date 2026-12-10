@@ -1,6 +1,87 @@
 use super::*;
 
 #[test]
+fn each_engine_menu_uses_only_its_own_heading_even_at_scaled_dpi() {
+    for dpi in [96, 144, 192] {
+        let bounds = RECT {
+            left: 7,
+            top: 10,
+            right: 707,
+            bottom: 350,
+        };
+        for count in 1..=4 {
+            for i in 0..count {
+                let cell = engine_cell(bounds, count, i, dpi);
+                let x = cell.left + 5;
+                assert_eq!(
+                    engine_at_heading(bounds, count, dpi, POINT { x, y: cell.top + 3 }),
+                    Some(i)
+                );
+                assert_eq!(
+                    engine_at_heading(
+                        bounds,
+                        count,
+                        dpi,
+                        POINT {
+                            x,
+                            y: cell.top + scale(21, dpi)
+                        }
+                    ),
+                    None
+                );
+            }
+        }
+        assert_eq!(
+            engine_at_heading(bounds, 0, dpi, POINT { x: 9, y: 12 }),
+            None
+        );
+    }
+}
+
+#[test]
+fn refresh_rates_keep_sixty_intervals_and_independent_engine_choices() {
+    use crate::{
+        model::Device,
+        sampler::{Rate, Snapshot},
+    };
+    use std::{sync::Arc, time::Duration};
+    for (rate, span) in [(Rate::Fast, 30), (Rate::Normal, 60), (Rate::Low, 240)] {
+        let gpu = Device::new(DeviceKind::Gpu, "gpu-a", "GPU");
+        let k = key(&gpu);
+        let mut s = Snapshot {
+            devices: vec![gpu],
+            ..Snapshot::default()
+        };
+        let mut v = super::super::View {
+            graph_rate: rate,
+            ..Default::default()
+        };
+        let selected: [Option<Arc<str>>; 4] = [Some("3D".into()), None, Some("Copy".into()), None];
+        v.engine_slots.insert(k.clone(), selected.clone());
+        let start = Instant::now();
+        let step = rate.interval();
+        for index in 0..=65 {
+            s.time = Some(start + index * step);
+            s.devices[0].value = Some(f64::from(index));
+            v.record(&s);
+        }
+        let visible: Vec<_> = v.histories[&k]
+            .usage
+            .within(s.time.unwrap(), 60 * step)
+            .collect();
+        assert_eq!(visible.len(), 61);
+        assert_eq!(
+            visible.last().unwrap().time - visible[0].time,
+            Duration::from_secs(span)
+        );
+        assert_eq!(v.engine_slots[&k], selected);
+        s.devices.clear();
+        v.record(&s);
+        assert!(v.engine_slots.is_empty());
+    }
+}
+
+#[test]
 fn kernel_histories_average_all_cpus_and_skip_missing_samples() {
     use crate::sampler::Snapshot;
     let time = Instant::now();
@@ -83,6 +164,7 @@ fn composition_uses_the_available_width_in_memory_list_order() {
 
 #[test]
 fn transfer_rate_scale_covers_both_directions_in_the_visible_window() {
+    use crate::model::HISTORY_SPAN;
     use std::time::Duration;
 
     let time = Instant::now();
@@ -92,8 +174,11 @@ fn transfer_rate_scale_covers_both_directions_in_the_visible_window() {
         .push(time - HISTORY_SPAN - Duration::from_secs(1), 999_999.0);
     history.incoming.push(time, 220.0);
     history.outgoing.push(time, 530.0);
-    assert_eq!(peak(&history, time, 125.0), 1024.0);
-    assert_eq!(peak(&Timelines::default(), time, 1024.0), 1024.0);
+    assert_eq!(peak(&history, time, HISTORY_SPAN, 125.0), 1024.0);
+    assert_eq!(
+        peak(&Timelines::default(), time, HISTORY_SPAN, 1024.0),
+        1024.0
+    );
 
     let (activity, transfer) = split(
         RECT {
@@ -108,5 +193,34 @@ fn transfer_rate_scale_covers_both_directions_in_the_visible_window() {
     assert_eq!(
         activity.bottom - activity.top,
         transfer.bottom - transfer.top
+    );
+}
+
+#[test]
+fn numa_histories_follow_node_ids_across_reordered_or_removed_samples() {
+    use crate::sampler::Snapshot;
+    let time = Instant::now();
+    let mut snapshot = Snapshot {
+        time: Some(time),
+        numa: vec![(2, 12.0), (0, 56.0)],
+        numa_kernel: vec![(0, 4.0), (2, 6.0)],
+        ..Default::default()
+    };
+    let mut view = super::super::View::default();
+    view.record(&snapshot);
+    assert_eq!(view.nodes[&2].0.recent(time).last().unwrap().value, 12.0);
+    assert_eq!(view.nodes[&0].1.recent(time).last().unwrap().value, 4.0);
+    snapshot.numa = vec![(0, 24.0)];
+    snapshot.time = Some(time + std::time::Duration::from_secs(1));
+    view.record(&snapshot);
+    assert!(!view.nodes.contains_key(&2));
+    assert_eq!(
+        view.nodes[&0]
+            .0
+            .recent(snapshot.time.unwrap())
+            .last()
+            .unwrap()
+            .value,
+        24.0
     );
 }

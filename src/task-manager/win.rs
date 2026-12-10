@@ -20,6 +20,26 @@ use windows_sys::core::{s, w};
 
 pub const TITLE: &str = "Rust 任务管理器";
 
+/// Keeps a DLL from the Windows system directory loaded while its exports are in use.
+pub struct SystemLibrary(usize);
+impl SystemLibrary {
+    pub fn load(name: windows_sys::core::PCWSTR) -> Option<Self> {
+        use windows_sys::Win32::System::LibraryLoader::{
+            LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+        };
+        let module = unsafe { LoadLibraryExW(name, null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) };
+        (!module.is_null()).then_some(Self(module as usize))
+    }
+    pub fn symbol(&self, name: &std::ffi::CStr) -> windows_sys::Win32::Foundation::FARPROC {
+        unsafe { GetProcAddress(self.0 as _, name.as_ptr().cast()) }
+    }
+}
+impl Drop for SystemLibrary {
+    fn drop(&mut self) {
+        unsafe { windows_sys::Win32::Foundation::FreeLibrary(self.0 as _) };
+    }
+}
+
 pub fn known_folder(id: &windows_sys::core::GUID) -> Option<PathBuf> {
     let mut pointer = null_mut();
     let result = unsafe { SHGetKnownFolderPath(id, 0, null_mut(), &mut pointer) };
@@ -84,7 +104,48 @@ pub fn message(window: HWND, text: &str, error: bool) {
     } else {
         MB_ICONINFORMATION
     };
-    unsafe { MessageBoxW(window, wide(text).as_ptr(), wide(TITLE).as_ptr(), style) };
+    unsafe {
+        MessageBoxW(
+            window,
+            wide(text).as_ptr(),
+            wide(crate::i18n::text(TITLE)).as_ptr(),
+            style,
+        )
+    };
+}
+
+pub fn copy_text(owner: HWND, text: &str) {
+    use windows_sys::Win32::{
+        Foundation::GlobalFree,
+        System::{
+            DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData},
+            Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock},
+        },
+    };
+    let text = wide(text);
+    let memory = unsafe { GlobalAlloc(GMEM_MOVEABLE, size_of_val(text.as_slice())) };
+    let mut transferred = false;
+    if !memory.is_null() {
+        unsafe {
+            let pointer = GlobalLock(memory).cast::<u16>();
+            if !pointer.is_null() {
+                pointer.copy_from_nonoverlapping(text.as_ptr(), text.len());
+                GlobalUnlock(memory);
+                if OpenClipboard(owner) != 0 {
+                    if EmptyClipboard() != 0 {
+                        transferred = !SetClipboardData(13 /* CF_UNICODETEXT */, memory).is_null();
+                    }
+                    CloseClipboard();
+                }
+            }
+            if !transferred {
+                GlobalFree(memory);
+            }
+        }
+    }
+    if !transferred {
+        message(owner, crate::i18n::text("未能复制到剪贴板，请重试。"), true);
+    }
 }
 
 pub fn owned(handle: HANDLE) -> io::Result<OwnedHandle> {
