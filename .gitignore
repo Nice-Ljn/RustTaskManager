@@ -4,7 +4,7 @@
 !/.gitignore
 !/.gitattributes
 !/AGENTS.md
-!/README.task-manager.md
+!/README.md
 !/LICENSE
 !/Cargo.toml
 !/Cargo.lock

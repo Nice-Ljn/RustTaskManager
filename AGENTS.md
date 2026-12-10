@@ -66,6 +66,6 @@ Add tests with every bug fix and user-visible behavior change. Keep tests determ
 
 ## Commit & Pull Request Guidelines
 
-The Git repository at the workspace root tracks only the standalone Rust Task Manager. Its scope is defined by the allowlist in `.gitignore`; the Nexus Mods Python project and local outputs remain outside version control. Keep the existing Rust source and test paths. Add new project-wide files, assets, or documentation to the allowlist when needed. The repository overview is `README.task-manager.md`; `README.md` documents the local Python project. Use `git status` to inspect changes and `git log --oneline` to inspect history.
+The Git repository at the workspace root tracks only the standalone Rust Task Manager. Its scope is defined by the allowlist in `.gitignore`; the Nexus Mods Python project and local outputs remain outside version control. Keep the existing Rust source and test paths. Add new project-wide files, assets, or documentation to the allowlist when needed. The repository overview is `README.md`. The local Python project documentation is `README.nexus-mods.local.md`. Use `git status` to inspect changes and `git log --oneline` to inspect history.
 
 Use short, imperative subjects, optionally with Conventional Commit prefixes (for example, `feat: add process grouping`). Pull requests should explain the motivation, summarize changes, list verification performed, link relevant issues, and include screenshots for visual changes.
