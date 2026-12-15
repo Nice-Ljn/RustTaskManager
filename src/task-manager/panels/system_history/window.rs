@@ -4,7 +4,7 @@ use std::{
     fs::{self, File},
     io::{self, Read, Write},
     os::windows::{ffi::OsStrExt, fs::OpenOptionsExt},
-    path::{Path, PathBuf},
+    path::Path,
     ptr::null,
 };
 
@@ -16,28 +16,16 @@ use windows_sys::Win32::{
         Registry::{HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, KEY_WOW64_64KEY, RRF_RT_REG_DWORD},
         SystemInformation::{GetLocalTime, GetSystemTimeAsFileTime},
     },
-    UI::Shell::FOLDERID_LocalAppData,
 };
 
 use crate::panels::registry::Key;
-use crate::win::{known_folder, ticks};
+use crate::win::{task_manager_settings, ticks};
 
 const RESET_KEY: &str = "AppHistoryLastResetTime";
 const SECOND: u64 = 10_000_000;
 const UNIX_EPOCH: u64 = 11_644_473_600 * SECOND;
 const DAY: u64 = 86_400 * SECOND;
 const MONTH: u64 = 30 * DAY;
-
-fn settings_path() -> io::Result<PathBuf> {
-    known_folder(&FOLDERID_LocalAppData)
-        .map(|p| p.join(r"Microsoft\Windows\TaskManager\settings.json"))
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::NotFound,
-                crate::i18n::text("找不到当前用户的本地应用数据目录"),
-            )
-        })
-}
 
 pub(super) fn now() -> u64 {
     let mut time = FILETIME::default();
@@ -111,7 +99,7 @@ pub(super) struct Period {
 
 impl Period {
     pub(super) fn current(&mut self, now: u64) -> io::Result<Window> {
-        let reset = read_reset(&settings_path()?)?;
+        let reset = read_reset(&task_manager_settings()?)?;
         let mut date = SYSTEMTIME::default();
         unsafe { GetLocalTime(&mut date) };
         Ok(self.update(
@@ -149,7 +137,7 @@ impl Period {
 
 pub fn reset_usage() -> io::Result<()> {
     // GetSystemTime, used by the original reset, has millisecond precision.
-    reset_at(&settings_path()?, now() / 10_000 * 10_000)
+    reset_at(&task_manager_settings()?, now() / 10_000 * 10_000)
 }
 
 fn reset_at(path: &Path, time: u64) -> io::Result<()> {

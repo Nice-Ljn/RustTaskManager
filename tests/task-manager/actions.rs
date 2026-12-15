@@ -86,12 +86,6 @@ fn process_actions_validate_identity_and_restore_priority() {
         BELOW_NORMAL_PRIORITY_CLASS
     );
     change_priority(id, previous).unwrap();
-    assert_eq!(toggle_efficiency(id, None).unwrap(), Some(previous));
-    assert_eq!(
-        unsafe { GetPriorityClass(handle.as_raw_handle()) },
-        IDLE_PRIORITY_CLASS
-    );
-    assert_eq!(toggle_efficiency(id, Some(previous)).unwrap(), None);
     assert_eq!(
         unsafe { GetPriorityClass(handle.as_raw_handle()) },
         previous

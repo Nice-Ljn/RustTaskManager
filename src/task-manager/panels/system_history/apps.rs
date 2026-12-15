@@ -80,6 +80,26 @@ impl Catalog {
             });
     }
 
+    pub(super) fn pending_entries(&self) -> Vec<crate::panels::history::Entry> {
+        self.families
+            .values()
+            .map(|app| crate::panels::history::Entry {
+                key: app.key.as_str().into(),
+                name: app.name.clone(),
+                system_kind: Some(app.kind),
+                local: true,
+                cpu: 0,
+                cpu_available: false,
+                received: None,
+                sent: None,
+                metered: None,
+                unmetered: None,
+                tile_bytes: None,
+                system_network_total: None,
+            })
+            .collect()
+    }
+
     pub(super) fn apply(&self, rows: &mut HashMap<String, Usage>) {
         for (mut key, mut usage) in std::mem::take(rows) {
             if usage.kind == SystemAppKind::Packaged {

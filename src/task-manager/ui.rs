@@ -1,5 +1,7 @@
 mod dump_result;
 mod icons;
+mod layout_settings;
+pub(crate) mod page_data;
 mod performance;
 mod processes;
 mod settings;
@@ -68,6 +70,9 @@ const GRAPH: u16 = 122;
 const DISK_PERCENT: u16 = 132;
 const NETWORK_PERCENT: u16 = 133;
 const SUMMARY: u16 = 134;
+const SIDEBAR_SUMMARY: u16 = 136;
+const SIDEBAR_GRAPHS: u16 = 137;
+const GPUI_PROCESSES: u16 = 135;
 const COPY: u16 = 123;
 const DETAILS: u16 = 124;
 const DEVICE_HEADING: u16 = 125;
@@ -91,6 +96,7 @@ struct Controls {
     options: HWND,
     search: HWND,
     end: HWND,
+    efficiency: HWND,
     list: HWND,
     table: HWND,
     devices: HWND,
@@ -110,6 +116,7 @@ impl Controls {
             self.options,
             self.search,
             self.end,
+            self.efficiency,
             self.list,
             self.table,
             self.devices,
@@ -204,8 +211,11 @@ struct App {
     instance: HINSTANCE,
     controls: OnceCell<Controls>,
     sampler: OnceCell<Sampler>,
+    page_data: RefCell<Option<page_data::PageData>>,
     state: RefCell<State>,
     previous_dpi: Cell<u32>,
+    grids: RefCell<[layout_settings::Grid; 2]>,
+    placement: [Cell<Option<[i32; 5]>>; 2],
     palette: Cell<Palette>,
     acrylic: Cell<bool>,
     sync_search: Cell<bool>,
@@ -231,6 +241,7 @@ enum Effect {
     Diagnostics(crate::panels::startup::impact::Diagnostics),
     DiagnosticFailed(actions::diagnostics::ReadError),
     Updated,
+    PageChanged(Page),
     Efficiency(ProcessId, Option<u32>),
     Dump(std::path::PathBuf),
     WindowTabs(String),
@@ -248,6 +259,7 @@ impl App {
         };
         state.processes.grouped = preferences.grouped;
         state.tables.load_columns();
+        state.performance.load_sidebar();
         Self {
             icons: RefCell::new(icons::Cache::default()),
             elevated: actions::elevation::is_elevated().unwrap_or(false),
@@ -258,8 +270,11 @@ impl App {
             instance,
             controls: OnceCell::new(),
             sampler: OnceCell::new(),
+            page_data: RefCell::default(),
             state: RefCell::new(state),
             previous_dpi: Cell::new(0),
+            grids: RefCell::default(),
+            placement: Default::default(),
             palette: Cell::new(Palette::new(preferences.theme)),
             acrylic: Cell::new(false),
             sync_search: Cell::new(false),
@@ -285,6 +300,13 @@ impl App {
         let navigation = self.child(w!("LISTBOX"), "", WS_TABSTOP | PICKER, 0, NAVIGATION)?;
         let button = WS_TABSTOP | BS_OWNERDRAW as u32;
         let end = self.child(w!("BUTTON"), crate::i18n::text("结束任务"), button, 0, END)?;
+        let efficiency = self.child(
+            w!("BUTTON"),
+            crate::i18n::text("效率模式"),
+            WS_TABSTOP | (BS_CHECKBOX | BS_PUSHLIKE) as u32,
+            0,
+            EFFICIENCY,
+        )?;
         let run = self.child(
             w!("BUTTON"),
             crate::i18n::text("运行新任务"),
@@ -350,6 +372,7 @@ impl App {
             options,
             search,
             end,
+            efficiency,
             list,
             table,
             devices,
@@ -377,7 +400,7 @@ impl App {
             crate::win::wide(crate::i18n::text("搜索进程名称或 PID")).as_ptr() as LPARAM,
         );
         style::watch_search_focus(search);
-        processes::initialize(list, self.dpi(), &self.state.borrow().processes.columns);
+        processes::initialize(self, list);
         tables::initialize(table);
         self.update_fonts();
         let preferences = self.state.borrow().preferences;
@@ -476,7 +499,11 @@ impl App {
             scale(performance::DEVICE_ROW_HEIGHT, dpi) as LPARAM,
         );
         processes::set_row_height(controls.list, dpi, true);
-        processes::set_row_height(controls.table, dpi, self.state.borrow().page == Page::Users);
+        processes::set_row_height(
+            controls.table,
+            dpi,
+            matches!(self.state.borrow().page, Page::Users | Page::Startup),
+        );
     }
 
     fn client(&self) -> RECT {
@@ -515,12 +542,62 @@ impl App {
         ));
     }
 
+    fn performance_summary(&self) -> performance::Summary {
+        let state = self.state.borrow();
+        if state.page == Page::Performance {
+            state.performance.summary
+        } else {
+            performance::Summary::Off
+        }
+    }
+
+    fn show_performance_controls(&self) {
+        let Some(c) = self.controls.get() else { return };
+        let page = self.state.borrow().page;
+        let summary = self.performance_summary();
+        let full = summary == performance::Summary::Off;
+        for hwnd in [c.navigation, c.heading, c.options, c.status] {
+            show(hwnd, full);
+        }
+        show(c.run, full && page != Page::Settings);
+        let performance = page == Page::Performance;
+        show(
+            c.devices,
+            performance && summary != performance::Summary::Graph,
+        );
+        show(
+            c.graph,
+            performance && summary != performance::Summary::Sidebar,
+        );
+        show(c.details, performance && full);
+        show(c.device_title, performance && full);
+    }
+
     fn layout(&self) {
         let Some(c) = self.controls.get().copied() else {
             return;
         };
         let dpi = self.dpi();
         let s = |value| scale(value, dpi);
+        let summary = self.performance_summary();
+        if summary != performance::Summary::Off {
+            let client = self.client();
+            let control = if summary == performance::Summary::Graph {
+                c.graph
+            } else {
+                c.devices
+            };
+            let margin = s(4);
+            place(
+                control,
+                margin,
+                margin,
+                client.right - 2 * margin,
+                client.bottom - 2 * margin,
+            );
+            unsafe { InvalidateRect(self.window.get(), null(), 0) };
+            return;
+        }
         let layout = Layout::new(self.client(), dpi);
         let Layout {
             rail,
@@ -544,7 +621,23 @@ impl App {
         let options = right - s(36);
         let run = options - s(134);
         let end = run - s(148);
-        place(c.heading, left, top - s(2), end - left - s(8), s(42));
+        let heading_right = if self.state.borrow().page == Page::Processes && !compact {
+            end - s(142)
+        } else {
+            end
+        };
+        place(
+            c.heading,
+            left,
+            top - s(2),
+            heading_right - left - s(8),
+            s(42),
+        );
+        if compact {
+            place(c.efficiency, right - s(134), search.top, s(134), s(36));
+        } else {
+            place(c.efficiency, end - s(142), top + s(2), s(134), s(36));
+        }
         place(c.end, end, top + s(2), s(140), s(36));
         place(c.run, run, top + s(2), s(126), s(36));
         place(c.options, options, top + s(2), s(36), s(36));
@@ -561,17 +654,8 @@ impl App {
         c.settings.layout(&layout, dpi);
 
         let device_top = layout.device_top(dpi);
-        let summary = self.state.borrow().performance.summary;
-        let sidebar = if summary {
-            0
-        } else {
-            s(if compact { 168 } else { 204 }).min(width / 3)
-        };
-        let plot_left = if summary {
-            left
-        } else {
-            left + sidebar + s(if compact { 18 } else { 30 })
-        };
+        let sidebar = s(if compact { 168 } else { 204 }).min(width / 3);
+        let plot_left = left + sidebar + s(if compact { 18 } else { 30 });
         let plot_width = right - plot_left;
         place(
             c.devices,
@@ -581,11 +665,7 @@ impl App {
             footer - device_top - s(12),
         );
         place(c.device_title, plot_left, device_top, plot_width, s(34));
-        let plot_top = if summary {
-            device_top
-        } else {
-            device_top + s(44)
-        };
+        let plot_top = device_top + s(44);
         let metrics_height = {
             let state = self.state.borrow();
             state
@@ -612,12 +692,22 @@ impl App {
     }
 
     fn switch_page(&self, page: Page) {
+        self.switch_page_to(page, None);
+    }
+
+    fn switch_page_to(&self, page: Page, detail: Option<ProcessId>) {
         let Some(c) = self.controls.get().copied() else {
             return;
         };
         if self.state.borrow().page == Page::Processes && page != Page::Processes {
             processes::leave(self);
         }
+        let change_frame = self.state.borrow().performance.summary != performance::Summary::Off
+            && (self.state.borrow().page == Page::Performance) != (page == Page::Performance);
+        if change_frame {
+            layout_settings::save_window(self);
+        }
+        self.grids.borrow_mut()[1].save(self.dpi());
         self.set_list_frozen(false);
         self.state.borrow_mut().page = page;
         if page != Page::Startup
@@ -628,6 +718,7 @@ impl App {
         send(c.navigation, LB_SETCURSEL, page as usize, 0);
         win::set_text(c.heading, page.title());
         show(c.search, page.searchable());
+        show(c.efficiency, page == Page::Processes);
         show(c.list, page == Page::Processes);
         show(c.table, page.uses_table());
         show(c.run, page != Page::Settings);
@@ -650,7 +741,8 @@ impl App {
             self.sync_search.set(false);
             send(c.search, EM_SETCUEBANNER, 1, wide(cue).as_ptr() as LPARAM);
         }
-        tables::set_page(self, page);
+        self.restore_page_data();
+        tables::set_page(self, page, detail);
         if page == Page::Processes {
             let selected = processes::selection(self).map(|p| p.id);
             processes::refresh(self, selected, false);
@@ -658,12 +750,9 @@ impl App {
         if page == Page::Performance {
             performance::refresh(self);
         }
-        for window in [c.devices, c.graph, c.details, c.device_title] {
-            show(
-                window,
-                page == Page::Performance
-                    && (!self.state.borrow().performance.summary || window == c.graph),
-            );
+        self.show_performance_controls();
+        if change_frame {
+            layout_settings::switch_window(self);
         }
         if let Some(sampler) = self.sampler.get() {
             sampler.select_page(page);
@@ -713,10 +802,9 @@ impl App {
     }
 
     fn display_snapshot(&self, sampler: &Sampler, mut snapshot: Snapshot) {
-        if self.state.borrow().page == Page::Startup
-            && let crate::panels::PanelData::Startup(entries) = &mut snapshot.panel
         {
-            self.update_startup_diagnostics(entries);
+            let state = self.state.borrow();
+            self.apply_page_data(state.page, state.preferences, &mut snapshot);
         }
         let selected = processes::selection(self).map(|process| process.id);
         let table_selection = tables::selection(self);
@@ -743,6 +831,42 @@ impl App {
         }
         self.status();
         self.maybe_read_diagnostics();
+    }
+
+    fn apply_page_data(&self, page: Page, prefs: Preferences, snapshot: &mut Snapshot) {
+        if !matches!(page, Page::History | Page::Startup) {
+            return;
+        }
+        if let Some(data) = self.page_data.borrow().as_ref() {
+            let revision = if prefs.local_history && page == Page::History {
+                self.sampler
+                    .get()
+                    .map_or(0, Sampler::local_history_revision)
+            } else {
+                0
+            };
+            data.apply(page, prefs, snapshot, revision);
+            if page == Page::Startup
+                && let crate::panels::PanelData::Startup(entries) = &mut snapshot.panel
+            {
+                self.update_startup_diagnostics(entries);
+            }
+        }
+    }
+
+    fn restore_page_data(&self) {
+        let mut state = self.state.borrow_mut();
+        self.apply_page_data(state.page, state.preferences, &mut state.snapshot);
+    }
+
+    fn refresh_page_data(&self, page: Page) {
+        if self.state.borrow().page == page && matches!(page, Page::History | Page::Startup) {
+            let selected = tables::selection(self);
+            self.restore_page_data();
+            tables::refresh(self, selected.as_ref(), false);
+            self.status();
+            self.maybe_read_diagnostics();
+        }
     }
 
     fn update_startup_diagnostics(&self, entries: &mut Arc<[crate::panels::startup::Entry]>) {
@@ -880,6 +1004,22 @@ impl App {
             c.settings.sync_replacement(self.job.borrow().is_some());
         }
         let page = self.state.borrow().page;
+        if page == Page::Processes {
+            let selected = processes::selection(self);
+            let enabled = selected
+                .as_ref()
+                .is_some_and(|p| self.efficiency_allowed(p));
+            if !enabled && unsafe { GetFocus() } == c.efficiency {
+                unsafe { SetFocus(c.list) };
+            }
+            unsafe { EnableWindow(c.efficiency, i32::from(enabled)) };
+            send(
+                c.efficiency,
+                BM_SETCHECK,
+                usize::from(selected.is_some_and(|p| p.efficient == Some(true))),
+                0,
+            );
+        }
         if self.cancel_dump.borrow().is_some() {
             win::set_text(
                 c.end,
@@ -965,10 +1105,21 @@ impl App {
                 }
             }
             OPTIONS => self.options(),
+            GPUI_PROCESSES => {
+                let result = std::env::current_exe()
+                    .and_then(|path| std::process::Command::new(path).arg("--gpui").spawn());
+                if let Err(error) = result {
+                    win::message(self.window.get(), &error.to_string(), true);
+                }
+            }
             SEARCH if u32::from(notification) == EN_CHANGE && !self.sync_search.get() => {
                 let page = self.state.borrow().page;
                 let query = win::window_text(c.search);
-                self.state.borrow_mut().search = query;
+                {
+                    let mut state = self.state.borrow_mut();
+                    state.tables.revealed_process = None;
+                    state.search = query;
+                }
                 if page == Page::Processes {
                     let selected = processes::selection(self).map(|process| process.id);
                     processes::refresh(self, selected, true);
@@ -977,8 +1128,14 @@ impl App {
                     tables::refresh(self, selected.as_ref(), true);
                 }
             }
+            DEVICES if u32::from(notification) == LBN_DBLCLK => self.command(SIDEBAR_SUMMARY, 0),
             DEVICES if u32::from(notification) == LBN_SELCHANGE => performance::change_device(self),
             REFRESH => {
+                let page = self.state.borrow().page;
+                if let Some(data) = self.page_data.borrow().as_ref() {
+                    data.refresh(page, self.state.borrow().preferences, false);
+                }
+                self.refresh_page_data(page);
                 if let Some(sampler) = self.sampler.get() {
                     sampler.refresh();
                 }
@@ -1005,6 +1162,7 @@ impl App {
             NORMS => {
                 let mut state = self.state.borrow_mut();
                 state.processes.memory_percent = !state.processes.memory_percent;
+                state.processes.save_units();
                 drop(state);
                 unsafe { InvalidateRect(c.list, null(), 0) };
             }
@@ -1016,6 +1174,7 @@ impl App {
                 } else {
                     state.processes.network_percent = !state.processes.network_percent;
                 }
+                state.processes.save_units();
                 drop(state);
                 processes::refresh(self, selected, false);
             }
@@ -1029,14 +1188,28 @@ impl App {
                 drop(state);
                 unsafe { InvalidateRect(c.graph, null(), 0) };
             }
-            SUMMARY => {
-                let value = {
-                    let mut state = self.state.borrow_mut();
-                    state.performance.summary = !state.performance.summary;
-                    state.performance.summary
+            SUMMARY | SIDEBAR_SUMMARY if self.state.borrow().page == Page::Performance => {
+                let target = if id == SUMMARY {
+                    performance::Summary::Graph
+                } else {
+                    performance::Summary::Sidebar
                 };
-                let _ = value;
+                let previous = self.performance_summary();
+                let change_frame = previous == performance::Summary::Off || previous == target;
+                if change_frame {
+                    layout_settings::save_window(self);
+                }
+                self.state.borrow_mut().performance.toggle_summary(target);
+                self.show_performance_controls();
+                if change_frame {
+                    layout_settings::switch_window(self);
+                }
                 self.layout();
+                unsafe { SetFocus(if id == SUMMARY { c.graph } else { c.devices }) };
+            }
+            SIDEBAR_GRAPHS => {
+                self.state.borrow_mut().performance.toggle_sidebar_graphs();
+                unsafe { InvalidateRect(c.devices, null(), 0) };
             }
             COPY => performance::copy(self),
             END if self.state.borrow().page != Page::Processes => tables::primary(self),
@@ -1064,6 +1237,7 @@ impl App {
         unsafe { GetWindowRect(c.options, &mut rect) };
         let mut entries = vec![
             (REFRESH, crate::i18n::text("立即刷新\tF5"), 0),
+            (GPUI_PROCESSES, crate::gpui_ui::title(), 0),
             (0, "", MF_SEPARATOR),
             (
                 FAST,
@@ -1239,6 +1413,14 @@ impl App {
                 sampler.set_history_source(preferences.local_history);
             }
         }
+        if previous.all_history != preferences.all_history
+            || previous.local_history != preferences.local_history
+        {
+            if let Some(data) = self.page_data.borrow().as_ref() {
+                data.prepare_history(preferences);
+            }
+            self.refresh_page_data(Page::History);
+        }
         self.status();
         self.button_state();
         if let Err(error) = preferences.save() {
@@ -1254,13 +1436,16 @@ impl App {
         }
     }
 
-    fn jump(&self, page: Page, pid: u32) {
-        self.jump_filter(page, pid.to_string());
+    fn show_details(&self, id: ProcessId) {
+        self.switch_page_to(Page::Details, Some(id));
+        if let Some(c) = self.controls.get() {
+            unsafe { SetFocus(c.table) };
+        }
     }
 
-    fn jump_filter(&self, page: Page, query: String) {
+    fn show_services(&self, query: String) {
         self.state.borrow_mut().search = query;
-        self.switch_page(page);
+        self.switch_page(Page::Services);
         if let Some(c) = self.controls.get() {
             unsafe { SetFocus(c.table) };
         }
@@ -1308,15 +1493,18 @@ impl App {
             self.privileged_action(actions::privileged::Action::End(members));
             return;
         }
-        if page == Page::Processes
-            && command == EFFICIENCY
-            && processes::selected_members(self).is_some()
-        {
-            return;
-        }
         if let Some(process) = selected {
             self.process_action_on(command, process);
         }
+    }
+
+    fn efficiency_allowed(&self, process: &Process) -> bool {
+        let page = self.state.borrow().page;
+        self.job.borrow().is_none()
+            && (page == Page::Details
+                || (page == Page::Processes && processes::selected_application(self).is_none()))
+            && process.efficient.is_some()
+            && actions::efficiency::available(process.id)
     }
 
     fn process_action_on(&self, command: u16, process: Process) {
@@ -1329,6 +1517,9 @@ impl App {
         }
         if command == END {
             self.privileged_action(actions::privileged::Action::End(vec![id]));
+            return;
+        }
+        if command == EFFICIENCY && !self.efficiency_allowed(&process) {
             return;
         }
         if command == EFFICIENCY
@@ -1354,7 +1545,7 @@ impl App {
         };
         self.run_job(move |owner| match command {
             END => actions::end_task(id).map(|_| Effect::Updated),
-            EFFICIENCY => actions::toggle_efficiency(id, priority)
+            EFFICIENCY => actions::efficiency::toggle(id, priority)
                 .map(|priority| Effect::Efficiency(id, priority)),
             DEBUG => actions::debugger::attach(id).map(|()| Effect::None),
             SWITCH => actions::switch_to(id, process.window as HWND).map(|_| Effect::Switched),
@@ -1499,6 +1690,15 @@ impl App {
                 win::message(self.window.get(), &error.to_string(), true);
             }
             Some(Ok(Effect::Updated)) => self.command(REFRESH, 0),
+            Some(Ok(Effect::PageChanged(page))) => {
+                if let Some(data) = self.page_data.borrow().as_ref() {
+                    data.refresh(page, self.state.borrow().preferences, true);
+                }
+                self.refresh_page_data(page);
+                if let Some(sampler) = self.sampler.get() {
+                    sampler.refresh();
+                }
+            }
             Some(Ok(Effect::Efficiency(id, priority))) => {
                 let mut state = self.state.borrow_mut();
                 if let Some(priority) = priority {
@@ -1564,10 +1764,7 @@ impl App {
             return;
         };
         match choice {
-            Choice::Locate(_) => {
-                self.jump(Page::Details, id.pid);
-                tables::reveal_process(self, process);
-            }
+            Choice::Locate(_) => self.show_details(id),
             Choice::End(_) => {
                 if self.confirm(&crate::local_format!(
                     "确定要结束 {}（PID {}）吗？未保存的工作可能丢失。",
@@ -1597,6 +1794,7 @@ impl App {
 
     fn start_sampler(&self, window: HWND) -> io::Result<()> {
         let state = self.state.borrow();
+        *self.page_data.borrow_mut() = Some(page_data::PageData::start(window, state.preferences)?);
         let sampler = Sampler::start(window, state.page, state.preferences)?;
         let _ = self.sampler.set(sampler);
         Ok(())
@@ -1675,7 +1873,21 @@ pub fn run() -> io::Result<()> {
 }
 
 fn message_loop(app: &App, window: HWND) -> io::Result<()> {
-    unsafe { ShowWindow(window, SW_SHOWDEFAULT) };
+    use windows_sys::Win32::System::Threading::{
+        GetStartupInfoW, STARTF_USESHOWWINDOW, STARTUPINFOW,
+    };
+    let mut startup = STARTUPINFOW::default();
+    unsafe { GetStartupInfoW(&mut startup) };
+    let show = if startup.dwFlags & STARTF_USESHOWWINDOW != 0 {
+        i32::from(startup.wShowWindow)
+    } else {
+        SW_SHOWDEFAULT
+    };
+    let maximize = layout_settings::restore_window(app, true) == Some(true);
+    unsafe { ShowWindow(window, show) };
+    if maximize && unsafe { IsWindowVisible(window) } != 0 && unsafe { IsIconic(window) } == 0 {
+        unsafe { ShowWindow(window, SW_MAXIMIZE) };
+    }
     let mut message = MSG::default();
     loop {
         let next = unsafe { GetMessageW(&mut message, null_mut(), 0, 0) };
@@ -1758,6 +1970,19 @@ fn message_loop(app: &App, window: HWND) -> io::Result<()> {
             }
         }
         if message.message == WM_KEYDOWN {
+            if message.wParam == VK_ESCAPE as usize {
+                match app.performance_summary() {
+                    performance::Summary::Graph => {
+                        app.command(SUMMARY, 0);
+                        continue;
+                    }
+                    performance::Summary::Sidebar => {
+                        app.command(SIDEBAR_SUMMARY, 0);
+                        continue;
+                    }
+                    performance::Summary::Off => {}
+                }
+            }
             if message.wParam == VK_F5 as usize {
                 app.command(REFRESH, 0);
                 continue;
@@ -1875,6 +2100,12 @@ unsafe extern "system" fn window_proc(
                 }
             };
         }
+        WM_CLOSE | WM_QUERYENDSESSION | WM_EXITSIZEMOVE => {
+            for grid in app.grids.borrow_mut().iter_mut() {
+                grid.save(app.dpi());
+            }
+            layout_settings::save_window(app);
+        }
         WM_ACTIVATEAPP if wparam == 0 => {
             app.set_list_frozen(false);
         }
@@ -1906,11 +2137,16 @@ unsafe extern "system" fn window_proc(
         }
         WM_GETMINMAXINFO => {
             let dpi = app.dpi();
+            let minimum = if app.performance_summary() == performance::Summary::Off {
+                MIN_CLIENT
+            } else {
+                (184, 80)
+            };
             let mut rect = RECT {
                 left: 0,
                 top: 0,
-                right: scale(MIN_CLIENT.0, dpi),
-                bottom: scale(MIN_CLIENT.1, dpi),
+                right: scale(minimum.0, dpi),
+                bottom: scale(minimum.1, dpi),
             };
             unsafe { AdjustWindowRectExForDpi(&mut rect, WS_OVERLAPPEDWINDOW, 0, 0, dpi) };
             let limits = unsafe { &mut *(lparam as *mut MINMAXINFO) };
@@ -1973,6 +2209,9 @@ unsafe extern "system" fn window_proc(
         }
         WM_CONTEXTMENU => {
             if let Some(c) = app.controls.get() {
+                if wparam as HWND == c.devices {
+                    performance::sidebar_context(app, coordinates(lparam));
+                }
                 if wparam as HWND == c.graph {
                     performance::context(app, coordinates(lparam));
                 }
@@ -1994,6 +2233,12 @@ unsafe extern "system" fn window_proc(
         }
         SNAPSHOT_READY => {
             app.update();
+            return 0;
+        }
+        page_data::READY => {
+            if let Some(page) = Page::from_index(wparam) {
+                app.refresh_page_data(page);
+            }
             return 0;
         }
         icons::READY => {
@@ -2020,7 +2265,7 @@ unsafe extern "system" fn window_proc(
             return 1;
         }
         tray::CALLBACK => {
-            app.tray.notify(window, lparam as u32);
+            app.tray.notify(app, lparam as u32);
             return 0;
         }
         message if message == app.tray.taskbar_created => {
@@ -2028,6 +2273,7 @@ unsafe extern "system" fn window_proc(
             return 0;
         }
         WM_DESTROY => {
+            app.page_data.borrow_mut().take();
             app.cancel_kernel_dump();
             app.icons.borrow_mut().stop();
             app.tray.delete(window);

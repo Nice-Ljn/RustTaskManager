@@ -6,13 +6,7 @@ mod window;
 
 use super::history::{Entry, Mode, Summary};
 use crate::win::wide;
-use std::{
-    collections::HashMap,
-    io,
-    mem::size_of,
-    ptr::null_mut,
-    time::{Duration, Instant},
-};
+use std::{collections::HashMap, io, mem::size_of, ptr::null_mut, sync::Arc};
 use usage::{CostBytes, Usage};
 pub use window::reset_usage;
 use windows_sys::Win32::{
@@ -79,32 +73,21 @@ impl Drop for Library {
 }
 
 #[derive(Default)]
-pub struct Cache {
-    data: Option<(Instant, bool, Summary)>,
-    invalidated: bool,
+pub struct Reader {
+    previous: Option<(bool, Arc<Summary>)>,
     period: window::Period,
 }
-impl Cache {
-    pub fn summarize(&mut self, out: &mut Summary, all: bool, mhz: Option<u32>) {
-        if self.invalidated
-            || self.data.as_ref().is_none_or(|(at, scope, _)| {
-                *scope != all || at.elapsed() >= Duration::from_secs(60)
-            })
-        {
-            let previous = self
-                .data
-                .as_ref()
-                .filter(|(_, scope, data)| *scope == all && data.error.is_none())
-                .map(|(_, _, data)| data.entries.as_slice())
-                .unwrap_or_default();
-            let new = query(all, mhz, previous, &mut self.period);
-            self.data = Some((Instant::now(), all, new));
-            self.invalidated = false;
-        }
-        *out = self.data.as_ref().unwrap().2.clone();
-    }
-    pub fn invalidate(&mut self) {
-        self.invalidated = true;
+impl Reader {
+    pub fn read(&mut self, all: bool, preview: &dyn Fn(Arc<Summary>)) -> Arc<Summary> {
+        let previous = self
+            .previous
+            .as_ref()
+            .filter(|(scope, data)| *scope == all && data.error.is_none())
+            .map(|(_, data)| data.entries.as_slice())
+            .unwrap_or_default();
+        let data = Arc::new(query(all, None, previous, &mut self.period, preview));
+        self.previous = Some((all, data.clone()));
+        data
     }
 }
 
@@ -118,7 +101,13 @@ fn date(ticks: u64) -> SYSTEMTIME {
     st
 }
 
-fn query(all: bool, mhz: Option<u32>, previous: &[Entry], period: &mut window::Period) -> Summary {
+fn query(
+    all: bool,
+    mhz: Option<u32>,
+    previous: &[Entry],
+    period: &mut window::Period,
+    preview: &dyn Fn(Arc<Summary>),
+) -> Summary {
     let now = window::now();
     let mut summary = Summary {
         mode: Mode::System,
@@ -137,6 +126,20 @@ fn query(all: bool, mhz: Option<u32>, previous: &[Entry], period: &mut window::P
             &date(now),
             usage::processor_mhz(mhz),
             known_apps,
+            &|catalog| {
+                if !all {
+                    let entries = catalog.pending_entries();
+                    if !entries.is_empty() {
+                        preview(Arc::new(Summary {
+                            since: summary.since,
+                            mode: Mode::System,
+                            entries,
+                            loading_usage: true,
+                            ..Summary::default()
+                        }));
+                    }
+                }
+            },
         )
     });
     match result {
@@ -152,6 +155,7 @@ fn read(
     end: &SYSTEMTIME,
     mhz: Option<u32>,
     known_apps: &[Entry],
+    preview: &dyn Fn(&apps::Catalog),
 ) -> io::Result<Vec<Entry>> {
     if !cfg!(target_arch = "x86_64") || size_of::<Record>() != 64 || size_of::<Field>() != 24 {
         return Err(io::Error::from_raw_os_error(50));
@@ -184,6 +188,12 @@ fn read(
                 .ok_or_else(|| io::Error::from_raw_os_error(127))?,
         )
     };
+    // Installed apps already belong in the native history list before Windows
+    // returns usage. Read the Shell inventory once for both stages.
+    let catalog = apps::Catalog::read().ok();
+    if let Some(catalog) = &catalog {
+        preview(catalog);
+    }
     let user_sid = all.then(current_user_sid).flatten();
     let mut rows = HashMap::new();
     let mut hosts = [CostBytes::default(); 2];
@@ -273,7 +283,7 @@ fn read(
         }
     }
     retain_reset_rows(&mut rows, known_apps);
-    if let Ok(catalog) = apps::Catalog::read() {
+    if let Some(catalog) = catalog {
         catalog.apply(&mut rows);
     }
     Ok(rows

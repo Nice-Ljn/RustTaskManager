@@ -40,7 +40,9 @@ pub(super) fn processor_mhz(fallback: Option<u32>) -> Option<u32> {
     if max_mhz > 0 {
         Some(max_mhz)
     } else {
-        fallback.filter(|&n| n != 0)
+        fallback
+            .filter(|&n| n != 0)
+            .or_else(crate::sampler::max_cpu_mhz)
     }
 }
 

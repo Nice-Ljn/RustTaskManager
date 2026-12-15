@@ -192,4 +192,10 @@ fn live_process_utility() {
         samples.cpu_utility.unwrap()
     );
     assert!(measured > 0.0 && measured <= samples.cpu_utility.unwrap());
+    let count = unsafe { windows_sys::Win32::System::Threading::GetActiveProcessorCount(u16::MAX) };
+    let cycles = query.cycle_percent(id, count).unwrap();
+    assert!(
+        cycles > 0.0 && cycles <= 100.0,
+        "own process cycles {cycles}"
+    );
 }

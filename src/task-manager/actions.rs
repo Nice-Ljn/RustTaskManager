@@ -24,10 +24,14 @@ pub mod debugger;
 mod dump;
 pub use dump::{KernelDump, write_dump};
 pub mod diagnostics;
+pub mod efficiency;
 pub mod elevation;
 mod explorer;
 mod history_app;
-pub use history_app::{HistoryLaunch, activate_app, open_history_app};
+mod run_history;
+pub use history_app::{
+    HistoryLaunch, activate_app, history_file, history_search, open_history_app,
+};
 pub mod inspection;
 pub mod privileged;
 pub mod replacement;
@@ -217,9 +221,7 @@ pub fn set_virtualization(id: ProcessId, enabled: bool) -> io::Result<()> {
     Ok(())
 }
 
-pub fn toggle_efficiency(id: ProcessId, former_priority: Option<u32>) -> io::Result<Option<u32>> {
-    let handle = live_process(id, PROCESS_SET_INFORMATION)?;
-    check_critical(&handle)?;
+fn apply_efficiency(handle: &OwnedHandle, former_priority: Option<u32>) -> io::Result<Option<u32>> {
     let handle = handle.as_raw_handle();
     let mut power = PROCESS_POWER_THROTTLING_STATE {
         Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
@@ -256,8 +258,13 @@ pub fn toggle_efficiency(id: ProcessId, former_priority: Option<u32>) -> io::Res
     if unsafe { SetPriorityClass(handle, next) } == 0 {
         return Err(io::Error::last_os_error());
     }
-    power.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
-    power.StateMask = if enabling { power.ControlMask } else { 0 };
+    // Task Manager releases control of execution speed when efficiency mode is turned off.
+    power.ControlMask = if enabling {
+        PROCESS_POWER_THROTTLING_EXECUTION_SPEED
+    } else {
+        0
+    };
+    power.StateMask = power.ControlMask;
     if unsafe {
         SetProcessInformation(
             handle,
@@ -288,9 +295,7 @@ pub fn switch_to(id: ProcessId, window: HWND) -> io::Result<()> {
 
 pub fn window_action(id: ProcessId, window: HWND, action: WindowAction) -> io::Result<()> {
     let _handle = live_process(id, 0)?;
-    let mut pid = 0;
-    unsafe { GetWindowThreadProcessId(window, &mut pid) };
-    if pid != id.pid {
+    if crate::win::app_window::owner(window) != id.pid {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
             crate::i18n::text("窗口已关闭"),
@@ -337,6 +342,10 @@ pub fn window_action(id: ProcessId, window: HWND, action: WindowAction) -> io::R
 
 pub fn image_path(id: ProcessId) -> io::Result<OsString> {
     let handle = live_process(id, 0)?;
+    process_image_path(&handle)
+}
+
+fn process_image_path(handle: &OwnedHandle) -> io::Result<OsString> {
     let mut path = vec![0; 32768];
     let mut length = path.len() as u32;
     if unsafe {
@@ -488,7 +497,7 @@ pub(crate) fn push_text(template: &mut Vec<u16>, value: &str) {
 
 fn run_template() -> Vec<u32> {
     const BUTTON: u16 = 0x80;
-    const EDIT: u16 = 0x81;
+    const COMBOBOX: u16 = 0x85;
     const STATIC: u16 = 0x82;
     let mut template = Vec::with_capacity(256);
     push_dword(
@@ -511,10 +520,10 @@ fn run_template() -> Vec<u32> {
             crate::i18n::text("输入程序或文档的名称，Windows 将打开它。"),
         ),
         (
-            tab | WS_BORDER | ES_AUTOHSCROLL as u32,
-            [8, 25, 254, 14],
+            tab | WS_VSCROLL | CBS_DROPDOWN as u32 | CBS_AUTOHSCROLL as u32,
+            [8, 25, 254, 110],
             RUN_COMMAND as u16,
-            EDIT,
+            COMBOBOX,
             "",
         ),
         (
@@ -580,18 +589,26 @@ pub fn run_new_task(instance: HINSTANCE, owner: HWND) -> io::Result<()> {
 }
 
 unsafe extern "system" fn run_dialog(window: HWND, msg: u32, wparam: WPARAM, _: LPARAM) -> isize {
+    let edit = unsafe { GetDlgItem(window, RUN_COMMAND) };
+    if msg == WM_INITDIALOG {
+        for command in run_history::recent() {
+            unsafe { SendMessageW(edit, CB_ADDSTRING, 0, wide(&command).as_ptr() as LPARAM) };
+        }
+        unsafe { SendMessageW(edit, CB_LIMITTEXT, 32767, 0) };
+        return 1;
+    }
     if msg != WM_COMMAND {
         return 0;
     }
-    let edit = unsafe { GetDlgItem(window, RUN_COMMAND) };
     match (wparam & 0xffff) as i32 {
         IDOK => {
             let input = win::window_text(edit);
             let admin = unsafe { IsDlgButtonChecked(window, RUN_ADMIN) } == BST_CHECKED;
             match launch_command(window, input.trim(), admin) {
-                Ok(()) => unsafe {
-                    EndDialog(window, 1);
-                },
+                Ok(()) => {
+                    run_history::remember(input.trim());
+                    unsafe { EndDialog(window, 1) };
+                }
                 Err(error) => win::message(window, &error.to_string(), true),
             }
         }

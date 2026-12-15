@@ -36,9 +36,7 @@ impl Applications {
             .enumerate()
             .filter(|(_, p)| p.group == Group::App)
         {
-            let key = process
-                .application
-                .as_ref()
+            let key = registered_id(process)
                 .zip(process.session)
                 .filter(|_| !process.desktop_shell);
             let application = key
@@ -54,31 +52,28 @@ impl Applications {
                     }
                     next
                 });
+            // Toolhelp enumeration order can change between samples. When several
+            // visible processes share an app ID, keep the oldest as its representative.
+            let representative = &mut self.items[application].summary;
+            let order = |p: &Process| (p.id.started == 0, p.id.started, p.id.pid);
+            if order(process) < order(representative) {
+                *representative = process.clone();
+            }
             owners[index] = Some(application);
         }
         for (index, process) in processes.iter().enumerate() {
             if owners[index].is_some() || process.desktop_shell || process.group == Group::System {
                 continue;
             }
-            if let Some(application) = process
-                .application
-                .as_ref()
-                .zip(process.session)
-                .and_then(|key| identities.get(&key))
-                .copied()
-            {
-                owners[index] = Some(application);
-                continue;
-            }
             let mut child = process;
-            // A registered app is not a helper of a different app just because
-            // one launched the other.
-            for _ in 0..processes.len() {
-                if child
-                    .application
-                    .as_deref()
-                    .is_some_and(|key| !key.contains(['\\', '/']) && key.contains('!'))
-                {
+            loop {
+                // A desktop AUMID (such as a browser profile or web app) is
+                // just as specific as a packaged AUMID. An EXE path is shared
+                // by unrelated instances and cannot identify a background owner.
+                if let Some(app_id) = registered_id(child) {
+                    owners[index] = child
+                        .session
+                        .and_then(|s| identities.get(&(app_id, s)).copied());
                     break;
                 }
                 let Some(&parent_index) = by_pid.get(&child.parent_pid) else {
@@ -91,6 +86,7 @@ impl Applications {
                     || child.session.is_none()
                     || child.session != parent.session
                     || parent.group == Group::System
+                    || parent.desktop_shell
                     || parent.name.eq_ignore_ascii_case("explorer.exe")
                 {
                     break;
@@ -193,6 +189,13 @@ impl Applications {
     }
 }
 
+fn registered_id(process: &Process) -> Option<&str> {
+    process
+        .application
+        .as_deref()
+        .filter(|key| !key.is_empty() && !key.contains(['\\', '/']))
+}
+
 fn matches(process: &Process, search: &str) -> bool {
     search.is_empty()
         || search.parse::<u32>().ok() == Some(process.id.pid)
@@ -248,10 +251,8 @@ fn aggregate(application: &mut Application, processes: &[Process]) {
         .max_by(|(_, a), (_, b)| a.total_cmp(b));
     summary.npu = npu.map(|(_, v)| v);
     summary.npu_engine = npu.and_then(|(i, _)| processes[i].npu_engine.clone());
-    summary.power = super::power::score(summary.cpu, summary.disk_activity, summary.gpu);
-    summary.power_trend = members.iter().try_fold(0.0f64, |sum, &i| {
-        Some((sum + processes[i].power_trend?).min(100.0))
-    });
+    summary.cpu_time = sum(|p| p.cpu_time);
+    (summary.power, summary.power_trend) = summary.power_scale.calculate(summary);
     summary.hung = members.iter().any(|&i| processes[i].hung);
     summary.suspended = members
         .iter()

@@ -83,6 +83,7 @@ pub struct Summary {
     pub since: u64,
     pub entries: Vec<Entry>,
     pub mode: Mode,
+    pub loading_usage: bool,
     pub full: bool,
     pub error: Option<i32>,
 }

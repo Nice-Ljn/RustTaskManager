@@ -81,6 +81,8 @@ impl Interfaces {
                     .map(|(rx, _)| rx);
             }
             let link_type = link_type(row);
+            let hardware_interface =
+                row.InterfaceAndOperStatusFlags._bitfield & HARDWARE_INTERFACE != 0;
             let (ipv4, ipv6) = addresses.get(&luid).cloned().unwrap_or_default();
             let physical_address = row
                 .PhysicalAddress
@@ -93,6 +95,7 @@ impl Interfaces {
             let info = || {
                 Arc::new(NetworkInfo {
                     link_type,
+                    hardware_interface,
                     name: if name.is_empty() {
                         Arc::from(description.as_str())
                     } else {
@@ -116,6 +119,7 @@ impl Interfaces {
             if adapter.info.name.as_ref() != if name.is_empty() { &description } else { &name }
                 || adapter.info.description.as_ref() != description
                 || adapter.info.link_type != link_type
+                || adapter.info.hardware_interface != hardware_interface
                 || adapter.info.receive_link != receive_link
                 || adapter.info.transmit_link != transmit_link
                 || adapter.info.ipv4.as_ref() != ipv4

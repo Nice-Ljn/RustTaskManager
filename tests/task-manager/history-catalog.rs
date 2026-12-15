@@ -2,6 +2,39 @@ use super::*;
 use crate::panels::system_history::{CostBytes, Field};
 
 #[test]
+fn installed_names_arrive_with_unknown_usage_until_srum_returns() {
+    let mut catalog = Catalog::default();
+    let package = "Example.App_2.0.0.0_x64__8wekyb3d8bbwe";
+    catalog.register("Example.App_8wekyb3d8bbwe!App", package, "Example");
+    let pending = catalog.pending_entries();
+    assert_eq!(pending.len(), 1);
+    let app = &pending[0];
+    assert_eq!(&*app.name, "Example");
+    assert!(app.visible_without_desktop_processes() && app.local());
+    assert!(!app.cpu_available);
+    assert!(
+        [
+            app.network(),
+            app.sent,
+            app.received,
+            app.metered,
+            app.unmetered,
+            app.tile_bytes
+        ]
+        .iter()
+        .all(Option::is_none)
+    );
+    let mut rows = HashMap::new();
+    catalog.apply(&mut rows);
+    let final_entry =
+        rows.remove(app.key.as_ref())
+            .unwrap()
+            .finish(app.key.to_string(), Some(3000), true);
+    assert_eq!(app.name, final_entry.name);
+    assert!(final_entry.cpu_available && final_entry.network() == Some(0));
+}
+
+#[test]
 fn packaged_history_uses_installed_families_and_retains_uninstalled_usage_in_all_processes() {
     let current = "Example.App_2.0.0.0_x64__8wekyb3d8bbwe";
     let previous = "Example.App_1.0.0.0_x64__8wekyb3d8bbwe";

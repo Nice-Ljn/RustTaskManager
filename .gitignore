@@ -21,8 +21,8 @@
 !/assets/
 /assets/*
 !/assets/task-manager.ico
-!/assets/task-manager.manifest
 !/assets/task-manager-icon.ps1
+!/assets/task-manager-efficiency.json
 !/assets/restore-task-manager.ps1
 
 !/docs/

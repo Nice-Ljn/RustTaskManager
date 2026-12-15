@@ -11,6 +11,10 @@ use windows_sys::Win32::{
 pub(super) struct Command(Vec<u16>);
 
 impl Command {
+    pub(super) fn text(&self) -> String {
+        String::from_utf16_lossy(&self.0)
+    }
+
     pub(super) fn literal(value: &str) -> Self {
         Self(value.encode_utf16().collect())
     }

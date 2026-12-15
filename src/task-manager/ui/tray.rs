@@ -142,7 +142,8 @@ impl Tray {
         self.publish(window, self.last.get().unwrap_or([None; 4]));
     }
 
-    pub(super) fn notify(&self, window: HWND, event: u32) {
+    pub(super) fn notify(&self, app: &super::App, event: u32) {
+        let window = app.window.get();
         match event {
             WM_LBUTTONUP => self.restore(window),
             WM_RBUTTONUP | WM_CONTEXTMENU => {
@@ -158,13 +159,20 @@ impl Tray {
                         menu,
                         MF_STRING,
                         1,
-                        crate::win::wide(crate::i18n::text("还原任务管理器")).as_ptr(),
+                        crate::win::wide(crate::i18n::text("还原")).as_ptr(),
                     );
                     AppendMenuW(
                         menu,
                         MF_STRING,
                         2,
-                        crate::win::wide(crate::i18n::text("退出")).as_ptr(),
+                        crate::win::wide(crate::i18n::text("关闭")).as_ptr(),
+                    );
+                    AppendMenuW(menu, MF_SEPARATOR, 0, null_mut());
+                    AppendMenuW(
+                        menu,
+                        MF_STRING | super::checked(app.state.borrow().preferences.topmost),
+                        3,
+                        crate::win::wide(crate::i18n::text("置于顶层")).as_ptr(),
                     );
                     let command = TrackPopupMenu(
                         menu,
@@ -181,6 +189,7 @@ impl Tray {
                 };
                 match selected {
                     1 => self.restore(window),
+                    3 => app.command(super::TOPMOST, 0),
                     2 => {
                         unsafe { PostMessageW(window, WM_CLOSE, 0, 0) };
                     }

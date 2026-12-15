@@ -163,6 +163,44 @@ fn composition_uses_the_available_width_in_memory_list_order() {
 }
 
 #[test]
+fn miniature_draws_the_sampled_activity_and_both_network_directions() {
+    let now = Instant::now();
+    let span = std::time::Duration::from_secs(8);
+    let mut history = Timelines::default();
+    for time in [now - span, now] {
+        history.usage.push(time, 50.0);
+        history.incoming.push(time, 96.0);
+        history.outgoing.push(time, 32.0);
+    }
+    let colors = DeviceColors {
+        line: 0x123456,
+        fill: 0x345678,
+        secondary: 0x456789,
+    };
+    let area = RECT {
+        left: 1,
+        top: 1,
+        right: 29,
+        bottom: 19,
+    };
+    let dc = unsafe { CreateCompatibleDC(null_mut()) };
+    let bitmap = unsafe { CreateBitmap(32, 22, 1, 32, std::ptr::null()) };
+    assert!(!dc.is_null() && !bitmap.is_null());
+    let old = unsafe { SelectObject(dc, bitmap) };
+    miniature(dc, area, DeviceKind::Cpu, &history, now, span, colors);
+    let cpu = unsafe { [GetPixel(dc, 10, 10), GetPixel(dc, 10, 14)] };
+    miniature(dc, area, DeviceKind::Network, &history, now, span, colors);
+    let network = unsafe { [GetPixel(dc, 10, 6), GetPixel(dc, 10, 14)] };
+    unsafe {
+        SelectObject(dc, old);
+        DeleteObject(bitmap);
+        DeleteDC(dc);
+    }
+    assert_eq!(cpu, [colors.line, colors.fill]);
+    assert_eq!(network, [colors.line, colors.secondary]);
+}
+
+#[test]
 fn transfer_rate_scale_covers_both_directions_in_the_visible_window() {
     use crate::model::HISTORY_SPAN;
     use std::time::Duration;

@@ -150,21 +150,96 @@ fn history_is_bounded_and_keeps_a_time_based_window() {
 }
 
 #[test]
-fn power_trend_uses_elapsed_time_and_resets_after_missing_samples() {
-    use crate::model::power::{Trend, label, score};
-    let now = Instant::now();
-    let mut trend = Trend::default();
-    assert_eq!(score(None, Some(50.0), None), None);
-    assert_eq!(score(Some(2.0), Some(4.0), Some(80.0)), Some(80.0));
-    assert_eq!(label(80.0), "非常高");
-    assert_eq!(trend.record(now, Some(0.0)), Some(0.0));
-    let gradual = trend
-        .record(now + Duration::from_secs(30), Some(80.0))
-        .unwrap();
-    assert!((10.0..30.0).contains(&gradual));
-    assert_eq!(trend.record(now + Duration::from_secs(31), None), None);
-    assert_eq!(
-        trend.record(now + Duration::from_secs(32), Some(5.0)),
-        Some(5.0)
-    );
+fn power_scores_match_the_installed_26100_reference_grid() {
+    // Each pair of little-endian doubles comes from WdcCalculatePowerUsage in
+    // Taskmgr.exe 10.0.26100.10248 with the inputs below, in this exact order.
+    let mut digest = 0xcbf29ce484222325u64;
+    let mut cases = 0;
+    for cpu in [0., 0.25, 2.5, 15., 100.] {
+        for disk in [0., 9., 76., 100.] {
+            for accelerator in [0., 4., 100., 200.] {
+                for ticks in [0, 13, 120, 399] {
+                    for processors in [0, 1, 8, 64] {
+                        for uptime in [0, 120] {
+                            if ticks == 0 && uptime == 0 {
+                                continue;
+                            }
+                            let p = Process {
+                                cpu: Some(cpu),
+                                cpu_time: Some(ticks),
+                                disk_activity: Some(disk),
+                                gpu: Some(accelerator / 2.),
+                                npu: Some(accelerator / 2.),
+                                ..Default::default()
+                            };
+                            let scale = power::Scale {
+                                processors,
+                                uptime_ticks: Some(uptime),
+                            };
+                            let (now, trend) = scale.calculate(&p);
+                            for byte in now
+                                .unwrap()
+                                .to_le_bytes()
+                                .into_iter()
+                                .chain(trend.unwrap().to_le_bytes())
+                            {
+                                digest = (digest ^ u64::from(byte)).wrapping_mul(0x100000001b3);
+                            }
+                            cases += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(cases, 2240);
+    assert_eq!(digest, 0xc7b5b1a523702945);
+}
+
+#[test]
+fn power_uses_native_weights_integer_boot_share_and_thresholds() {
+    use crate::model::power::{Scale, label};
+    let scale = Scale {
+        processors: 8,
+        uptime_ticks: Some(1000),
+    };
+    let mut p = Process {
+        cpu: Some(2.5),
+        cpu_time: Some(2999),
+        disk_activity: Some(50.0),
+        gpu: Some(80.0),
+        npu: Some(10.0),
+        ..Default::default()
+    };
+    assert_eq!(scale.calculate(&p), (Some(34.0), Some(18.5)));
+    p.cpu = Some(100.0);
+    assert_eq!(scale.calculate(&p), (Some(100.0), Some(100.0)));
+    p.cpu = None;
+    assert_eq!(scale.calculate(&p), (None, None));
+    p = Process {
+        cpu: Some(1.0),
+        cpu_time: Some(1),
+        ..Default::default()
+    };
+    let zero = Scale {
+        processors: 0,
+        uptime_ticks: Some(0),
+    };
+    assert_eq!(zero.calculate(&p), (Some(1.0), Some(2.0)));
+    p.cpu_time = Some(0);
+    assert_eq!(zero.calculate(&p), (Some(1.0), Some(1.0)));
+    assert_eq!(Scale::default().calculate(&p), (Some(1.0), None));
+    for (score, expected) in [
+        (0., "非常低"),
+        (9.999, "非常低"),
+        (10., "低"),
+        (29.999, "低"),
+        (30., "中"),
+        (59.999, "中"),
+        (60., "高"),
+        (89.999, "高"),
+        (90., "非常高"),
+    ] {
+        assert_eq!(label(score), expected);
+    }
 }

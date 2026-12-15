@@ -33,6 +33,14 @@ struct Timelines {
 
 type Key = (DeviceKind, Arc<str>);
 
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub(super) enum Summary {
+    #[default]
+    Off,
+    Graph,
+    Sidebar,
+}
+
 #[derive(Default)]
 pub(super) struct View {
     histories: HashMap<Key, Timelines>,
@@ -45,7 +53,8 @@ pub(super) struct View {
     selected: Option<Key>,
     refreshed_at: Option<Instant>,
     pub(super) per_cpu: bool,
-    pub(super) summary: bool,
+    pub(super) summary: Summary,
+    hide_sidebar_graphs: bool,
     show_kernel: bool,
     engine_selection: HashMap<Key, Arc<str>>,
     engine_slots: HashMap<Key, [Option<Arc<str>>; 4]>,
@@ -54,6 +63,38 @@ pub(super) struct View {
 }
 
 impl View {
+    pub(super) fn load_sidebar(&mut self) {
+        use crate::panels::preferences::read_view;
+        self.hide_sidebar_graphs = read_view("SidebarGraphsV1") == [0];
+        self.summary = match read_view("SidebarSummaryV1").as_slice() {
+            [1] => Summary::Sidebar,
+            [2] => Summary::Graph,
+            _ => Summary::Off,
+        };
+    }
+
+    pub(super) fn toggle_sidebar_graphs(&mut self) {
+        self.hide_sidebar_graphs = !self.hide_sidebar_graphs;
+        let _ = crate::panels::preferences::write_view(
+            "SidebarGraphsV1",
+            &[u8::from(!self.hide_sidebar_graphs)],
+        );
+    }
+
+    pub(super) fn toggle_summary(&mut self, target: Summary) {
+        self.summary = if self.summary == target {
+            Summary::Off
+        } else {
+            target
+        };
+        let value = match self.summary {
+            Summary::Off => 0,
+            Summary::Sidebar => 1,
+            Summary::Graph => 2,
+        };
+        let _ = crate::panels::preferences::write_view("SidebarSummaryV1", &[value]);
+    }
+
     pub(super) fn record(&mut self, snapshot: &Snapshot) {
         let Some(time) = snapshot.time else { return };
         let step = self.graph_rate.interval();
@@ -809,6 +850,60 @@ pub(super) fn paint_metrics(app: &App, dc: HDC, rect: RECT) {
     }
 }
 
+pub(super) fn sidebar_context(app: &App, (x, y): (i32, i32)) {
+    let Some(c) = app.controls.get() else { return };
+    let mut pt = POINT { x, y };
+    if (x, y) == (-1, -1) {
+        let index = send(c.devices, LB_GETCURSEL, 0, 0);
+        let mut r = RECT::default();
+        send(
+            c.devices,
+            LB_GETITEMRECT,
+            index as usize,
+            (&mut r as *mut RECT) as LPARAM,
+        );
+        pt = POINT {
+            x: r.left + 8,
+            y: r.top + 8,
+        };
+        unsafe { ClientToScreen(c.devices, &mut pt) };
+    } else {
+        let mut client = pt;
+        unsafe { ScreenToClient(c.devices, &mut client) };
+        let packed = (client.y as u16 as u32) << 16 | u32::from(client.x as u16);
+        let hit = send(c.devices, LB_ITEMFROMPOINT, 0, packed as LPARAM) as u32;
+        if hit >> 16 == 0 {
+            send(c.devices, LB_SETCURSEL, (hit & 0xffff) as usize, 0);
+            change_device(app);
+        }
+    }
+    let state = app.state.borrow();
+    let summary = state.performance.summary == Summary::Sidebar;
+    let graphs = !state.performance.hide_sidebar_graphs;
+    drop(state);
+    let items = [
+        (
+            super::SIDEBAR_SUMMARY,
+            crate::i18n::text("摘要视图"),
+            checked(summary),
+        ),
+        (
+            super::SIDEBAR_GRAPHS,
+            crate::i18n::text(if graphs {
+                "隐藏图形"
+            } else {
+                "显示图形"
+            }),
+            0,
+        ),
+        (0, "", MF_SEPARATOR),
+        (COPY, crate::i18n::text("复制"), 0),
+    ];
+    if let Some(id) = app.menu_choice(&items, pt.x, pt.y, TPM_LEFTALIGN) {
+        app.command(id, 0);
+    }
+}
+
 pub(super) fn context(app: &App, (mut x, mut y): (i32, i32)) {
     let state = app.state.borrow();
     let Some(device) = state.performance.device(&state.snapshot) else {
@@ -829,7 +924,7 @@ pub(super) fn context(app: &App, (mut x, mut y): (i32, i32)) {
     let numa = state.performance.numa;
     let has_nodes = state.performance.nodes.len() > 1;
     let show_kernel = state.performance.show_kernel;
-    let summary = state.performance.summary;
+    let summary = state.performance.summary == Summary::Graph;
     drop(state);
     if (x, y) == (-1, -1) {
         let mut rect = RECT::default();

@@ -7,6 +7,8 @@ import os
 import subprocess
 import tempfile
 import time
+import winreg
+from contextlib import contextmanager
 from pathlib import Path
 
 import probe
@@ -89,14 +91,18 @@ read = probe.bind(
 )
 
 
-def cells(handle, view, columns=7, *, headers=False):
+def cells(handle, view, columns=7, *, headers=False, row_index=None):
     pointer = alloc(handle, None, 4096, 0x3000, 4)
     if not pointer:
         raise ct.WinError(ct.get_last_error())
     finished = False
     try:
         rows = []
-        for row in range(1 if headers else min(6, probe.send(view, probe.LVM_GETITEMCOUNT))):
+        if row_index is None:
+            indices = range(1 if headers else min(6, probe.send(view, probe.LVM_GETITEMCOUNT)))
+        else:
+            indices = (row_index,)
+        for row in indices:
             values = []
             for column in range(columns):
                 if headers:
@@ -124,6 +130,50 @@ def cells(handle, view, columns=7, *, headers=False):
             free(handle, pointer, 0, 0x8000)
 
 
+@contextmanager
+def resource_units(window, *, network=False):
+    """Change the owned window's resource units and restore the saved preference."""
+    name = "ResourceUnitsV1"
+    with winreg.CreateKeyEx(
+        winreg.HKEY_CURRENT_USER,
+        r"Software\RustTaskManager",
+        access=winreg.KEY_QUERY_VALUE | winreg.KEY_SET_VALUE | winreg.KEY_WOW64_64KEY,
+    ) as key:
+        try:
+            previous = winreg.QueryValueEx(key, name)
+        except FileNotFoundError:
+            previous = None
+        original = (
+            previous[0][0] if previous and previous[1] == winreg.REG_BINARY and previous[0] else 0
+        )
+        current = original
+        changed = False
+        commands = ((2, 132), (4, 133)) if network else ((2, 132),)
+
+        def set_units(desired):
+            nonlocal current, changed
+            for bit, command in commands:
+                if current & bit != desired & bit:
+                    probe.send(window, probe.WM_COMMAND, command)
+                    current ^= bit
+                    changed = True
+
+        try:
+            yield lambda percent: set_units(0xFF if percent else 0)
+        finally:
+            # Both callers close this window on exit. Restore its preference even if it died.
+            if changed:
+                try:
+                    last = winreg.QueryValueEx(key, name)
+                except FileNotFoundError:
+                    last = None
+                if last == (bytes([current & 7]), winreg.REG_BINARY):
+                    if previous is None:
+                        winreg.DeleteValue(key, name)
+                    else:
+                        winreg.SetValueEx(key, name, 0, previous[1], previous[0])
+
+
 def run(native_pid, report_path=None, disk_only=False):
     root = Path(__file__).resolve().parents[2]
     name = "io-parity.json" if native_pid is not None else "io-rust-only.json"
@@ -142,7 +192,11 @@ def run(native_pid, report_path=None, disk_only=False):
     admin = None
     try:
         window = probe.await_rows(app)
-        with tempfile.TemporaryDirectory(prefix="rtm-io-parity-") as folder:
+        with (
+            tempfile.TemporaryDirectory(prefix="rtm-io-parity-") as folder,
+            resource_units(window, network=not disk_only) as set_percent,
+        ):
+            set_percent(False)
             download = subprocess.Popen(
                 [
                     str(curl_path),
@@ -227,8 +281,7 @@ def run(native_pid, report_path=None, disk_only=False):
                 "source": "Microsoft public ZIP download; never extracted or executed",
                 "rust_values": cells(app._handle, probe.child_window(window, 106)),
             }
-            for command in (132,) if disk_only else (132, 133):
-                probe.send(window, probe.WM_COMMAND, command)
+            set_percent(True)
             samples = []
             deadline = time.monotonic() + 80
             while True:

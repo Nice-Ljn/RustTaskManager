@@ -35,10 +35,13 @@ The standalone Windows 11 Rust Task Manager uses the MSVC Rust toolchain, C++ Bu
 - read-only GPU integration test: `cargo test --locked live_gpu_telemetry -- --ignored --nocapture` (requires a hardware GPU and its display driver).
 - process CPU utility integration test: `cargo test --locked live_process_utility -- --ignored --nocapture` (compares the test process with the sampled processor utility during bounded local work).
 - read-only debugger provider check: `cargo test --locked live_debugger_provider -- --ignored --nocapture` (reads the local WMI method signature).
+- read-only efficiency rules check: `cargo test --locked live_efficiency_rules -- --ignored --nocapture` (requires a saved Windows Task Manager efficiency exclusion list).
+- Release efficiency action check: `python tests/task-manager/probe_efficiency.py --report output/task-manager/verification/efficiency-release.json`. Uses a dedicated window and two temporary child processes. Requires sampling enabled, the Details PID column and the default exclusions for the fixture names.
 - all optional Windows integrations: `cargo test --locked -- --ignored --test-threads=1` (requires the hardware, Windows services, and apps listed below).
 - read-only NUMA, NPU and WLAN inventory: `cargo test --locked live_performance_inventory -- --ignored --nocapture`. With a running local NPU workload, setting `RTM_NPU_TEST_PID` additionally verifies nonzero usage for that PID.
 - read-only resident compressed memory check: `cargo test --locked live_compressed_memory -- --ignored --nocapture`.
 - Edge task tree check with a disposable browser profile: `cargo test --locked live_edge_process_tree -- --ignored --nocapture`.
+- Release process-group check: `python tests/task-manager/probe_process_groups.py --report output/task-manager/verification/process-groups-after.json`. Requires grouping by type, sampling enabled, the Details PID column, Windows Calculator and Clock with a shared Shell frame host, and Chrome. Use `--case frames` or `--case browsers` to run one fixture.
 - installed-app activation check with Windows Calculator: `cargo test --locked live_history_activation -- --ignored --nocapture`.
 - disk/network header check: `cargo test --locked live_io_headers -- --ignored --nocapture` (writes one disposable 8 MiB file, checks the physical-disk mean and filesystem counters, and compares the single-disk sample with the explicit PDH total).
 - read-only startup inventory check: `cargo test --locked live_startup_inventory -- --ignored --nocapture` (re-reads packaged states and reports measurement availability without requesting UAC).
@@ -47,6 +50,7 @@ The standalone Windows 11 Rust Task Manager uses the MSVC Rust toolchain, C++ Bu
 - format check: `cargo fmt --all -- --check`.
 - coverage: `cargo llvm-cov --locked --summary-only`. Install with `rustup component add llvm-tools-preview` and `cargo install cargo-llvm-cov --locked`.
 - live interaction and memory measurement: `.\.venv\Scripts\python.exe .\tests\task-manager\probe.py --seconds 60`.
+- Measure first rows and complete usage in a hidden release window with `python tests/task-manager/probe.py --page-latency history --report output/task-manager/verification/history-first.json`. Repeat with `--page-latency startup` and a separate report for the reverse order.
 - unattended phased memory and handle measurement: `.\.venv\Scripts\python.exe .\tests\task-manager\probe.py --phased --seconds 360 --report output/task-manager/verification/memory-phases.json` (hidden window, no Startup page or UAC).
 - interactive UAC foreground check: `.\.venv\Scripts\python.exe .\tests\task-manager\probe_foreground.py` (checks read-only startup diagnostics; skips UAC when the files are readable, otherwise the user confirms Windows UAC).
 - interactive UAC action check: `.\.venv\Scripts\python.exe .\tests\task-manager\probe_authorization.py` (uses only its disposable process, confirms app dialogs, and leaves Windows UAC to the user).

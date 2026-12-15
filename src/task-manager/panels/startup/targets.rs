@@ -1,8 +1,6 @@
-use crate::win::{from_wide, wide};
+use crate::win::{from_wide, identity::package_manifest};
 use quick_xml::{Reader, events::Event};
 use std::{
-    fs::File,
-    io::Read,
     os::windows::ffi::OsStrExt,
     path::{Component, Path, PathBuf},
     ptr::null_mut,
@@ -15,10 +13,6 @@ use windows::Win32::{
     UI::Shell::{IShellLinkW, SLGP_RAWPATH, ShellLink},
 };
 use windows::core::{Interface, PCWSTR};
-use windows_sys::Win32::{
-    Foundation::ERROR_INSUFFICIENT_BUFFER,
-    Storage::Packaging::Appx::{GetPackagePathByFullName, GetPackagesByPackageFamily},
-};
 
 pub(super) struct Target {
     pub path: PathBuf,
@@ -211,68 +205,6 @@ fn manifest_publisher(xml: &str) -> Option<String> {
             }
             Event::DocType(_) | Event::Eof => return None,
             _ => {}
-        }
-    }
-    None
-}
-
-fn package_manifest<T>(
-    family: &str,
-    mut select: impl FnMut(&Path, &str, &str) -> Option<T>,
-) -> Option<T> {
-    let family = wide(family);
-    let (mut count, mut length) = (0, 0);
-    if unsafe {
-        GetPackagesByPackageFamily(
-            family.as_ptr(),
-            &mut count,
-            null_mut(),
-            &mut length,
-            null_mut(),
-        )
-    } != ERROR_INSUFFICIENT_BUFFER
-        || count > 256
-        || length > 1_048_576
-    {
-        return None;
-    }
-    let mut names = vec![null_mut(); count as usize];
-    let mut buffer = vec![0; length as usize];
-    if unsafe {
-        GetPackagesByPackageFamily(
-            family.as_ptr(),
-            &mut count,
-            names.as_mut_ptr(),
-            &mut length,
-            buffer.as_mut_ptr(),
-        )
-    } != 0
-    {
-        return None;
-    }
-    for name in names.into_iter().take(count as usize) {
-        let mut length = 0;
-        if unsafe { GetPackagePathByFullName(name, &mut length, null_mut()) }
-            != ERROR_INSUFFICIENT_BUFFER
-            || length > 32768
-        {
-            continue;
-        }
-        let mut path = vec![0; length as usize];
-        if unsafe { GetPackagePathByFullName(name, &mut length, path.as_mut_ptr()) } != 0 {
-            continue;
-        }
-        let folder = PathBuf::from(from_wide(&path));
-        let mut xml = String::new();
-        if File::open(folder.join("AppxManifest.xml"))
-            .and_then(|file| file.take(2_097_153).read_to_string(&mut xml))
-            .is_err()
-            || xml.len() > 2_097_152
-        {
-            continue;
-        }
-        if let Some(result) = select(&folder, &unsafe { crate::win::owned_wide(name) }, &xml) {
-            return Some(result);
         }
     }
     None

@@ -4,20 +4,26 @@
 
 应用采用后台采样和 Win32 虚拟列表。高、正常、低刷新档分别每 0.5、1、4 秒采样，性能图显示最近 30 秒、60 秒或 4 分钟，也可暂停刷新。搜索词可跨页面保留，按住 Ctrl 可暂时固定进程列表，方便选中正在变动的行。
 
+主窗口启动时分别在后台读取应用历史和启动项。如果 Windows 还在统计当前用户的用量，应用历史会先显示已安装的应用名称，再补上 CPU 和网络数据。切回任一页面时立即显示上次读到的列表，刷新期间仍可浏览。
+
 ## 功能概览
 
 | 页面 | 主要功能 |
 | --- | --- |
-| 进程 | 17 个可选显示字段，可展开 Edge 标签页、扩展和服务宿主。支持效率模式、结束任务和重启资源管理器，可将指定的应用窗口移到前面、最小化或最大化。 |
+| 进程 | 共 18 列，包括可选的「隔离」列。可展开 Edge 标签页、扩展和服务宿主。支持效率模式、结束任务和重启资源管理器，可将指定的应用窗口移到前面、最小化或最大化。 |
 | 性能 | CPU 逻辑处理器及多 NUMA 节点图表、压缩内存、磁盘、Wi-Fi 网络名称与信号强度，以及可逐图选择引擎的 GPU/NPU 曲线。 |
-| 应用历史记录 | 查看 Windows SRUM 或本地采样历史，切换已安装应用和所有进程的系统历史，从记录打开应用。 |
-| 启动应用 | 启用或禁用桌面和打包启动项，查看当前运行状态、CPU 和磁盘用量以及启动影响。 |
-| 用户 | 按会话查看资源和进程，切换短名称和完整账户名，切换账户、连接、断开、注销、发送消息或打开 Windows 用户账户管理。 |
-| 详细信息 | 共 59 列，含 CPU 实用工具、操作系统上下文、专用与共享 NPU 内存。支持优先级、关联性、等待链、已注册的即时调试器和进程转储。System 的实时内核转储支持中途取消。 |
+| 应用历史记录 | 查看 Windows SRUM 或本地采样历史，切换已安装应用和所有进程的系统历史。从记录打开应用、联机搜索或查看可执行文件属性。 |
+| 启动应用 | 启用或禁用桌面和打包启动项，查看运行状态及启动影响。有多条进程测量记录的启动项可展开，查看各进程的 CPU 和磁盘用量。 |
+| 用户 | 按会话和进程查看资源，可选 GPU、NPU 利用率及对应引擎。支持完整账户名、切换账户、连接、断开、注销、发送消息和打开 Windows 用户账户管理。 |
+| 详细信息 | 覆盖本机 Windows 11 原版的 56 列，另有 9 个扩展列。支持批量选择、列宽、顺序和排序恢复。支持优先级、关联性、等待链、已注册的即时调试器和进程转储。System 的实时内核转储支持中途取消。 |
 | 服务 | 查看状态、PID、描述和服务宿主组，按服务支持的控制项启动、停止、重启、暂停或继续。 |
 | 设置 | 保存或重置个人设置和列选择，配置系统任务管理器入口和实时内核转储，从「提供反馈」打开 Windows 反馈中心。通知区域图标显示实时 CPU 负载，悬停可查看内存、磁盘和网络。 |
 
+进程页会把共用 Windows 窗口宿主的计算器、时钟列为各自的应用。浏览器辅助进程按 Windows 登记的应用标识或父进程链归组。[进程分组实测](docs/task-manager.md#进程分组实测)
+
 应用名称和图标取自 Windows Shell、应用注册信息及文件资源。启动应用缺少测量时，CPU 和磁盘列按原版显示 `0 毫秒` 和 `0 MB`，等级显示「未计量」或「无」。
+
+新增详细信息列的 Windows 计数器对照、转储完成窗口和八页操作均有[实机验证记录](docs/task-manager.md#2026-12-10-新增功能实测)。
 
 ## 仓库范围
 
@@ -25,7 +31,7 @@ Git 仓库位于工作区根目录，仅跟踪 Rust 任务管理器。当前工�
 
 - `src/task-manager/`：应用源码，入口为 `main.rs`。
 - `tests/task-manager/`：Rust 测试和可选的 Windows 交互探测脚本。
-- `assets/`：任务管理器图标、应用清单、图标生成和系统入口恢复脚本。
+- `assets/`：任务管理器图标、图标生成和系统入口恢复脚本。
 - `docs/task-manager.md`：使用说明、实机验证记录和已知限制。
 - `Cargo.toml`、`Cargo.lock`、`build.rs`：依赖、锁文件和 Windows 资源构建。
 
@@ -51,9 +57,15 @@ cargo build --release --locked
 
 程序默认使用普通权限，受限操作按需请求 Windows UAC 授权。
 
+从工具栏的选项菜单可打开「进程监视 (GPUI)」，也可运行 `./target/release/rust-task-manager.exe --gpui` 直接启动。进程页顶部显示 CPU、内存、磁盘、网络和 GPU 曲线。可在「全部」「应用」「后台进程」「系统进程」之间切换，按名称、PID 或程序路径搜索，按列排序和调整列宽。
+
+在 GPUI 窗口点击「性能」打开无侧栏的「全部设备」，可在「主次布局」和「平铺」之间切换。点击设备卡片或进程页顶部资源图打开对应详情，左侧出现设备列表。点击「展开查看」可放大逻辑处理器、引擎或读写、收发曲线。点击「全部设备」或顶部「性能」返回总览。部分指标取决于硬件和驱动提供的数据。
+
+性能总览按实际设备数量和窗口宽度排布。主次布局下，三个设备采用上方主图、下方两张辅助图，四个设备排成两列两排；较多设备保留 CPU、内存和主 GPU 在首组。每组末排剩两张时均分宽度，剩一张时将最后四张排成两列两排。设备较多时保留曲线可读高度并支持纵向滚动，窄窗口减少列数，虚拟网卡独立分组。
+
 首次打开后，可从侧栏切换页面。进程页可按应用名称、进程名或 PID 搜索，单击列表列头可排序。性能页选择设备查看曲线，按 Ctrl+C 复制当前设备数据。在设置中调整刷新速度和主题。界面启动时跟随 Windows 显示语言，提供简体中文、繁体中文和英文。其他语言优先使用系统任务管理器资源，自定义文字回退到英文。
 
-构建时会嵌入仓库中的应用图标和清单，无需手动复制资源。需要在 Windows 11 上重新生成图标时运行：
+构建时会嵌入仓库中的应用图标和 GPUI 提供的 Windows 清单，无需手动复制资源。需要在 Windows 11 上重新生成图标时运行：
 
 ```powershell
 powershell -NoProfile -File assets/task-manager-icon.ps1
@@ -83,7 +95,7 @@ powershell -NoProfile -File assets/restore-task-manager.ps1
 
 - 系统应用历史从原版保存的最近一次重置时间开始，首次使用时参考 Windows 安装时间，最多回看 30 天。CPU 时间按应用汇总前台与后台周期，再使用 Windows 报告的最大处理器 MHz 换算到秒。[实机核对记录](docs/task-manager.md#应用历史记录-1)
 - 系统历史页的「删除使用历史记录」更新原版和 Rust 版共用的统计起点。可选的本地模式单独保存 Rust 运行期间采集的最多 768 条记录，「清除本地历史」只重置本地模式。
-- 主题、刷新速度、起始页及可选列等设置按 Windows 用户保存。启动诊断授权结果只缓存在本次会话中。
+- 主题、刷新速度、起始页、完整窗口与摘要窗口各自的位置和最大化状态、各页列宽、列顺序和排序、资源显示单位及性能侧栏图形按 Windows 用户保存。启动诊断授权结果只缓存在本次会话中。
 - 开发探测输出位于 `output/`，构建产物位于 `target/`，均不纳入 Git。
 
 ## 开发检查
@@ -102,6 +114,7 @@ cargo test --locked live_process_classification -- --ignored --nocapture
 cargo test --locked live_gpu_telemetry -- --ignored --nocapture
 cargo test --locked live_process_utility -- --ignored --nocapture
 cargo test --locked live_debugger_provider -- --ignored --nocapture
+cargo test --locked live_efficiency_rules -- --ignored --nocapture
 cargo test --locked live_performance_inventory -- --ignored --nocapture
 cargo test --locked live_compressed_memory -- --ignored --nocapture
 cargo test --locked live_io_headers -- --ignored --nocapture
@@ -133,10 +146,14 @@ cargo llvm-cov --locked --summary-only
 
 ```powershell
 python tests/task-manager/probe.py --seconds 60
+python tests/task-manager/probe.py --page-latency history --report output/task-manager/verification/history-first.json
+python tests/task-manager/probe.py --page-latency startup --report output/task-manager/verification/startup-first.json
 python tests/task-manager/probe_authorization.py
 python tests/task-manager/probe_io_parity.py --native-pid <original-taskmgr-pid>
 python tests/task-manager/probe_io_parity.py --rust-only
 python tests/task-manager/probe_disk_percent.py
+python tests/task-manager/probe_process_groups.py --report output/task-manager/verification/process-groups-after.json
+python tests/task-manager/probe_efficiency.py --report output/task-manager/verification/efficiency-release.json
 python tests/task-manager/compare_native.py
 python tests/task-manager/probe.py --phased --seconds 360 --report output/task-manager/verification/memory-phases.json
 python tests/task-manager/probe_replacement.py

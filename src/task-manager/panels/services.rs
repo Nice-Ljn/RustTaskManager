@@ -30,6 +30,7 @@ pub struct Catalog {
 pub struct HostedService {
     pub name: Arc<str>,
     pub display: Arc<str>,
+    pub can_stop: bool,
 }
 
 #[derive(Default)]
@@ -60,6 +61,7 @@ impl HostNames {
                 hosts.entry(entry.pid).or_default().push(HostedService {
                     name: entry.name,
                     display: entry.description,
+                    can_stop: entry.controls & SERVICE_ACCEPT_STOP != 0,
                 });
             }
             self.entries

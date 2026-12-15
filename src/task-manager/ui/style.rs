@@ -163,6 +163,10 @@ pub(super) fn paint_chrome(app: &App, dc: HDC, printing: bool) {
     }
     let palette = app.palette.get();
     let client = app.client();
+    if app.performance_summary() != super::performance::Summary::Off {
+        fill(dc, client, palette.surface);
+        return;
+    }
     let dpi = app.dpi();
     let layout = Layout::new(client, dpi);
     let s = |value| scale(value, dpi);

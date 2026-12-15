@@ -30,6 +30,9 @@ impl SystemLibrary {
         let module = unsafe { LoadLibraryExW(name, null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) };
         (!module.is_null()).then_some(Self(module as usize))
     }
+    pub fn ordinal(&self, number: u16) -> windows_sys::Win32::Foundation::FARPROC {
+        unsafe { GetProcAddress(self.0 as _, usize::from(number) as *const u8) }
+    }
     pub fn symbol(&self, name: &std::ffi::CStr) -> windows_sys::Win32::Foundation::FARPROC {
         unsafe { GetProcAddress(self.0 as _, name.as_ptr().cast()) }
     }
@@ -47,6 +50,17 @@ pub fn known_folder(id: &windows_sys::core::GUID) -> Option<PathBuf> {
         (result >= 0 && !pointer.is_null()).then(|| PathBuf::from(unsafe { owned_wide(pointer) }));
     unsafe { CoTaskMemFree(pointer.cast()) };
     path
+}
+
+pub fn task_manager_settings() -> io::Result<PathBuf> {
+    known_folder(&windows_sys::Win32::UI::Shell::FOLDERID_LocalAppData)
+        .map(|p| p.join(r"Microsoft\Windows\TaskManager\settings.json"))
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                crate::i18n::text("找不到当前用户的本地应用数据目录"),
+            )
+        })
 }
 
 pub type QuerySystem = unsafe extern "system" fn(i32, *mut c_void, u32, *mut u32) -> NTSTATUS;
@@ -160,4 +174,5 @@ pub fn owned(handle: HANDLE) -> io::Result<OwnedHandle> {
 pub fn ticks(value: FILETIME) -> u64 {
     (u64::from(value.dwHighDateTime) << 32) | u64::from(value.dwLowDateTime)
 }
+pub(crate) mod app_window;
 pub(crate) mod identity;

@@ -74,7 +74,7 @@ impl Page {
 pub enum PanelData {
     #[default]
     None,
-    History(history::Summary),
+    History(Arc<history::Summary>),
     Startup(Arc<[startup::Entry]>),
     Users(Vec<sessions::User>),
     Services(Vec<services::Service>),

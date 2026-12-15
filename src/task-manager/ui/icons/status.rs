@@ -10,7 +10,6 @@ pub(in crate::ui) fn draw(
     if process.hung {
         return;
     }
-    let palette = app.palette.get();
     let (symbol, color) = if process.suspended == Some(true) {
         ("\u{e769}", super::super::style::rgb(190, 128, 0))
     } else if process.efficient == Some(true) {
@@ -18,6 +17,29 @@ pub(in crate::ui) fn draw(
     } else {
         return;
     };
+    draw_symbol(app, info, column, symbol, color, None);
+}
+
+pub(in crate::ui) fn isolation(app: &super::super::App, info: &NMLVCUSTOMDRAW, column: usize) {
+    draw_symbol(
+        app,
+        info,
+        column,
+        "\u{f2ae}",
+        app.palette.get().accent,
+        Some("AppContainer"),
+    );
+}
+
+fn draw_symbol(
+    app: &super::super::App,
+    info: &NMLVCUSTOMDRAW,
+    column: usize,
+    symbol: &str,
+    color: u32,
+    label: Option<&str>,
+) {
+    let palette = app.palette.get();
     let mut rect = RECT {
         top: column as i32,
         left: LVIR_BOUNDS as i32,
@@ -52,12 +74,23 @@ pub(in crate::ui) fn draw(
                 background
             },
         );
-        let color = if palette.high_contrast {
+        let foreground = if info.nmcd.uItemState & CDIS_SELECTED != 0 && palette.high_contrast {
+            palette.selection_text
+        } else {
             palette.text
+        };
+        let color = if palette.high_contrast {
+            foreground
         } else {
             color
         };
-        super::super::style::text(dc, symbol, rect, app.icon_font.get(), color, DT_CENTER);
+        let mut icon_rect = rect;
+        if let Some(label) = label {
+            icon_rect.right = (rect.left + scale(23, app.dpi())).min(rect.right);
+            rect.left = icon_rect.right;
+            super::super::style::text(dc, label, rect, app.reading_font.get(), foreground, DT_LEFT);
+        }
+        super::super::style::text(dc, symbol, icon_rect, app.icon_font.get(), color, DT_CENTER);
         RestoreDC(dc, saved);
     }
 }

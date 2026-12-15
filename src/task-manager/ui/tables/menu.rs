@@ -21,6 +21,8 @@ const DUMP_SETTINGS: u16 = 384;
 const MANAGE_USERS: u16 = 380;
 const SWITCH_ACCOUNT: u16 = 385;
 const OPEN_HISTORY: u16 = 381;
+const STARTUP_EXPAND: u16 = 387;
+const STARTUP_COLLAPSE: u16 = 388;
 const CLEAR_HISTORY: u16 = 140;
 const HISTORY_SCOPE: u16 = 141;
 const STARTUP_SETTINGS: u16 = 142;
@@ -89,7 +91,7 @@ pub(in crate::ui) fn append_options(
         entries.push((
             OPEN_HISTORY,
             crate::i18n::text("打开应用"),
-            if matches!(super::selection(app), Some(Target::History(_, true))) {
+            if matches!(super::selection(app), Some(Target::History(row)) if row.local()) {
                 0
             } else {
                 MF_GRAYED
@@ -150,12 +152,14 @@ pub(in crate::ui) fn command(app: &App, command: u16) -> bool {
         }
         MANAGE_USERS => app.run_job(|w| actions::manage_users(w).map(|()| Effect::None)),
         OPEN_HISTORY => {
-            if let Some(Target::History(key, true)) = super::selection(app) {
-                if let Some(process) = history_window(app, &key) {
+            if let Some(Target::History(row)) = super::selection(app)
+                && row.local()
+            {
+                if let Some(process) = history_window(app, &row.key) {
                     app.process_action_on(SWITCH, process);
                 } else {
                     app.run_job(move |w| {
-                        actions::open_history_app(w, &key).map(Effect::HistoryLaunch)
+                        actions::open_history_app(w, &row.key).map(Effect::HistoryLaunch)
                     });
                 }
             }
@@ -169,12 +173,14 @@ pub(in crate::ui) fn command(app: &App, command: u16) -> bool {
                     )) && let Some(sampler) = app.sampler.get()
                     {
                         sampler.clear_history();
+                        app.refresh_page_data(Page::History);
                     }
                 } else if app.confirm(crate::i18n::text(
                     "要删除使用历史记录吗？原版和 Rust 版将共用新的统计起点。",
                 )) {
                     app.run_job(|_| {
-                        crate::panels::system_history::reset_usage().map(|()| Effect::Updated)
+                        crate::panels::system_history::reset_usage()
+                            .map(|()| Effect::PageChanged(Page::History))
                     });
                 }
             }
@@ -196,12 +202,12 @@ pub(in crate::ui) fn command(app: &App, command: u16) -> bool {
         }
         GOTO_DETAILS if app.state.borrow().page == Page::Processes => {
             if let Some(process) = processes::selection(app) {
-                app.jump(Page::Details, process.id.pid);
+                app.show_details(process.id);
             }
         }
         GOTO_SERVICES if app.state.borrow().page == Page::Processes => {
             if let Some(process) = processes::selection(app) {
-                app.jump(Page::Services, process.id.pid);
+                app.show_services(process.id.pid.to_string());
             }
         }
         _ => return false,
@@ -214,7 +220,7 @@ fn history_clearable(app: &App) -> bool {
     state.page == Page::History
         && matches!(&state.snapshot.panel, PanelData::History(data)
             if if state.preferences.local_history { matches!(data.mode, Mode::Saved | Mode::Temporary)
-                && (!data.entries.is_empty() || data.error.is_some()) } else { data.mode == Mode::System && data.error.is_none() })
+                && (!data.entries.is_empty() || data.error.is_some()) } else { data.mode == Mode::System && !data.loading_usage && data.error.is_none() })
 }
 
 fn history_clear_label(app: &App) -> &'static str {
@@ -244,7 +250,7 @@ pub(in crate::ui) fn primary_label(app: &App) -> Option<(&'static str, bool)> {
             crate::i18n::text("结束任务"),
             row.id.pid > 4 && row.id.started != 0,
         )),
-        Target::Service(row) => match row.state {
+        Target::Service(row, _) => match row.state {
             SERVICE_STOPPED => Some((crate::i18n::text("启动服务"), true)),
             SERVICE_RUNNING => Some((
                 crate::i18n::text("停止服务"),
@@ -276,10 +282,10 @@ pub(in crate::ui) fn primary(app: &App) {
         Target::Startup(_) => STARTUP_ENABLE,
         Target::User(_) => DISCONNECT,
         Target::Process(_) => END,
-        Target::Service(row) if row.state == SERVICE_STOPPED => SERVICE_START_ID,
-        Target::Service(row) if row.state == SERVICE_PAUSED => SERVICE_RESUME_ID,
-        Target::Service(_) => SERVICE_STOP_ID,
-        Target::History(..) => return,
+        Target::Service(row, _) if row.state == SERVICE_STOPPED => SERVICE_START_ID,
+        Target::Service(row, _) if row.state == SERVICE_PAUSED => SERVICE_RESUME_ID,
+        Target::Service(..) => SERVICE_STOP_ID,
+        Target::History(_) | Target::StartupProcess(..) => return,
     };
     execute(app, selected, action);
 }
@@ -314,31 +320,67 @@ pub(in crate::ui) fn context(app: &App, (mut x, mut y): (i32, i32)) {
     }
 }
 
-fn menu_entries(app: &App, page: Page, selected: Option<&Target>) -> Vec<(u16, &'static str, u32)> {
+pub(super) fn menu_entries(
+    app: &App,
+    page: Page,
+    selected: Option<&Target>,
+) -> Vec<(u16, &'static str, u32)> {
     let busy = app.job.borrow().is_some();
     let disabled = |enabled| if enabled && !busy { 0 } else { MF_GRAYED };
     match selected {
-        Some(Target::Startup(row)) => vec![
-            (
-                STARTUP_ENABLE,
-                crate::i18n::text("启用"),
-                disabled(row.status == startup::Status::Disabled),
-            ),
-            (
-                STARTUP_DISABLE,
-                crate::i18n::text("禁用"),
-                disabled(row.status == startup::Status::Enabled),
-            ),
-            SEPARATOR,
+        Some(Target::Startup(row)) => {
+            let mut entries = Vec::new();
+            if !row.children.is_empty() {
+                let expanded = processes::selected_index(app.controls.get().unwrap().table)
+                    .is_some_and(|i| {
+                        super::startup_children_visible(&app.state.borrow().tables, i)
+                    });
+                entries.push(if expanded {
+                    (STARTUP_COLLAPSE, crate::i18n::text("折叠"), 0)
+                } else {
+                    (STARTUP_EXPAND, crate::i18n::text("展开"), 0)
+                });
+            }
+            entries.extend([
+                (
+                    STARTUP_ENABLE,
+                    crate::i18n::text("启用"),
+                    disabled(row.status == startup::Status::Disabled),
+                ),
+                (
+                    STARTUP_DISABLE,
+                    crate::i18n::text("禁用"),
+                    disabled(row.status == startup::Status::Enabled),
+                ),
+                SEPARATOR,
+                (
+                    STARTUP_LOCATION,
+                    crate::i18n::text("打开文件所在的位置"),
+                    disabled(row.path.is_some()),
+                ),
+                (
+                    STARTUP_PROPERTIES,
+                    crate::i18n::text("属性"),
+                    disabled(row.path.is_some()),
+                ),
+                (
+                    STARTUP_ONLINE,
+                    crate::i18n::text("联机搜索"),
+                    disabled(true),
+                ),
+                (
+                    STARTUP_SETTINGS,
+                    crate::i18n::text("打开 Windows 启动应用设置"),
+                    disabled(true),
+                ),
+            ]);
+            entries
+        }
+        Some(Target::StartupProcess(_, child)) => vec![
             (
                 STARTUP_LOCATION,
                 crate::i18n::text("打开文件所在的位置"),
-                disabled(row.path.is_some()),
-            ),
-            (
-                STARTUP_PROPERTIES,
-                crate::i18n::text("属性"),
-                disabled(row.path.is_some()),
+                disabled(child.image.path.is_some()),
             ),
             (
                 STARTUP_ONLINE,
@@ -346,9 +388,9 @@ fn menu_entries(app: &App, page: Page, selected: Option<&Target>) -> Vec<(u16, &
                 disabled(true),
             ),
             (
-                STARTUP_SETTINGS,
-                crate::i18n::text("打开 Windows 启动应用设置"),
-                disabled(true),
+                STARTUP_PROPERTIES,
+                crate::i18n::text("属性"),
+                disabled(child.image.path.is_some()),
             ),
         ],
         Some(Target::User(row)) => vec![
@@ -386,16 +428,26 @@ fn menu_entries(app: &App, page: Page, selected: Option<&Target>) -> Vec<(u16, &
                 disabled(row.logon_time.is_some()),
             ),
         ],
-        Some(Target::History(key, local)) => vec![
+        Some(Target::History(row)) => vec![
             (
                 OPEN_HISTORY,
                 crate::i18n::text("打开应用"),
-                disabled(*local),
+                disabled(row.local()),
             ),
             (
                 SWITCH,
                 crate::i18n::text("切换到窗口"),
-                disabled(*local && history_window(app, key).is_some()),
+                disabled(row.local() && history_window(app, &row.key).is_some()),
+            ),
+            (
+                ONLINE,
+                crate::i18n::text("联机搜索"),
+                disabled(!row.name.trim().is_empty()),
+            ),
+            (
+                PROPERTIES,
+                crate::i18n::text("属性"),
+                disabled(actions::history_file(&row.key).is_some()),
             ),
             (
                 HISTORY_SOURCE,
@@ -430,7 +482,7 @@ fn menu_entries(app: &App, page: Page, selected: Option<&Target>) -> Vec<(u16, &
                 (
                     EFFICIENCY,
                     crate::i18n::text("效率模式"),
-                    allowed | checked(row.efficient == Some(true)),
+                    disabled(app.efficiency_allowed(row)) | checked(row.efficient == Some(true)),
                 ),
                 SEPARATOR,
                 (PRIORITY, crate::i18n::text("设置优先级…"), allowed),
@@ -483,7 +535,7 @@ fn menu_entries(app: &App, page: Page, selected: Option<&Target>) -> Vec<(u16, &
             ]);
             entries
         }
-        Some(Target::Service(row)) => {
+        Some(Target::Service(row, host)) => {
             let can_stop = matches!(row.state, SERVICE_RUNNING | SERVICE_PAUSED)
                 && row.controls & SERVICE_ACCEPT_STOP != 0;
             let can_pause = row.controls & SERVICE_ACCEPT_PAUSE_CONTINUE != 0;
@@ -517,7 +569,7 @@ fn menu_entries(app: &App, page: Page, selected: Option<&Target>) -> Vec<(u16, &
                 (
                     GOTO_DETAILS,
                     crate::i18n::text("转到详细信息"),
-                    if row.pid != 0 { 0 } else { MF_GRAYED },
+                    if host.is_some() { 0 } else { MF_GRAYED },
                 ),
                 (
                     SERVICE_ONLINE,
@@ -574,6 +626,8 @@ pub(in crate::ui) fn access_key(app: &App, key: u8) -> bool {
         (Page::Details, b'O') => LOCATION,
         (Page::Details, b'L') => ONLINE,
         (Page::History, b'O') => OPEN_HISTORY,
+        (Page::History, b'S' | b'L') => ONLINE,
+        (Page::History, b'P' | b'I') => PROPERTIES,
         (Page::Startup, b'E') => STARTUP_ENABLE,
         (Page::Startup, b'D') => STARTUP_DISABLE,
         (Page::Startup, b'I') => STARTUP_PROPERTIES,
@@ -635,31 +689,32 @@ fn execute(app: &App, selected: Target, command_id: u16) {
     }
     match selected {
         Target::Process(process) => process_action(app, *process, command_id),
-        Target::Startup(entry) => app.run_job(move |owner| match command_id {
-            STARTUP_ENABLE | STARTUP_DISABLE => {
+        Target::Startup(entry) => match command_id {
+            STARTUP_EXPAND | STARTUP_COLLAPSE => {
+                super::expand(app, Some(command_id == STARTUP_EXPAND))
+            }
+            STARTUP_ENABLE | STARTUP_DISABLE => app.run_job(move |owner| {
                 let enabled = command_id == STARTUP_ENABLE;
                 if let Some(action) = startup::machine_request(&entry, enabled) {
-                    action
-                        .run(owner)
-                        .map(|done| if done { Effect::Updated } else { Effect::None })
+                    action.run(owner).map(|done| {
+                        if done {
+                            Effect::PageChanged(Page::Startup)
+                        } else {
+                            Effect::None
+                        }
+                    })
                 } else {
-                    startup::change(&entry, enabled).map(|()| Effect::Updated)
+                    startup::change(&entry, enabled).map(|()| Effect::PageChanged(Page::Startup))
                 }
-            }
-            STARTUP_LOCATION | STARTUP_PROPERTIES => {
-                let Some(path) = entry.path else {
-                    return Ok(Effect::None);
-                };
-                if command_id == STARTUP_LOCATION {
-                    actions::open_path_location(owner, path.as_os_str())?;
-                } else {
-                    actions::file_properties(owner, path.as_os_str())?;
-                }
-                Ok(Effect::None)
-            }
-            STARTUP_ONLINE => actions::search_online(owner, &entry.name).map(|()| Effect::None),
-            _ => Ok(Effect::None),
-        }),
+            }),
+            _ => startup_file_action(app, command_id, entry.path, entry.name),
+        },
+        Target::StartupProcess(_, child) => startup_file_action(
+            app,
+            command_id,
+            child.image.path.clone(),
+            child.image.name.clone(),
+        ),
         Target::User(user) => {
             if command_id == SWITCH_ACCOUNT {
                 app.run_job(move |_| sessions::switch_account(&user).map(|()| Effect::None));
@@ -711,10 +766,12 @@ fn execute(app: &App, selected: Target, command_id: u16) {
                 });
             }
         }
-        Target::Service(service) => {
+        Target::Service(service, host) => {
             let change = match command_id {
-                GOTO_DETAILS if service.pid != 0 => {
-                    app.jump(Page::Details, service.pid);
+                GOTO_DETAILS => {
+                    if let Some(id) = host {
+                        app.show_details(id);
+                    }
                     return;
                 }
                 SERVICE_ONLINE => {
@@ -732,12 +789,49 @@ fn execute(app: &App, selected: Target, command_id: u16) {
             };
             app.privileged_action(actions::privileged::Action::service(&service.name, change));
         }
-        Target::History(key, true) if command_id == SWITCH => {
-            if let Some(process) = history_window(app, &key) {
-                app.process_action_on(SWITCH, process);
+        Target::History(row) => match command_id {
+            SWITCH if row.local() => {
+                if let Some(process) = history_window(app, &row.key) {
+                    app.process_action_on(SWITCH, process);
+                }
+            }
+            ONLINE => app.run_job(move |owner| {
+                actions::search_online(owner, &actions::history_search(&row.key, &row.name))
+                    .map(|()| Effect::None)
+            }),
+            PROPERTIES => app.run_job(move |owner| {
+                let path = actions::history_file(&row.key)
+                    .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))?;
+                actions::file_properties(owner, path.as_os_str()).map(|()| Effect::None)
+            }),
+            _ => {}
+        },
+    }
+}
+
+fn startup_file_action(
+    app: &App,
+    command: u16,
+    path: Option<std::path::PathBuf>,
+    name: std::sync::Arc<str>,
+) {
+    match command {
+        STARTUP_LOCATION | STARTUP_PROPERTIES => {
+            if let Some(path) = path {
+                app.run_job(move |owner| {
+                    if command == STARTUP_LOCATION {
+                        actions::open_path_location(owner, path.as_os_str())?;
+                    } else {
+                        actions::file_properties(owner, path.as_os_str())?;
+                    }
+                    Ok(Effect::None)
+                });
             }
         }
-        Target::History(..) => {}
+        STARTUP_ONLINE => {
+            app.run_job(move |owner| actions::search_online(owner, &name).map(|()| Effect::None))
+        }
+        _ => {}
     }
 }
 
@@ -790,8 +884,8 @@ fn process_action(app: &App, process: Process, action: u16) {
                 ));
             }
         }
-        GOTO_DETAILS => app.jump(Page::Details, process.id.pid),
-        GOTO_SERVICES => app.jump(Page::Services, process.id.pid),
+        GOTO_DETAILS => app.show_details(process.id),
+        GOTO_SERVICES => app.show_services(process.id.pid.to_string()),
         END => {
             if app.confirm(&crate::local_format!(
                 "确定要结束 {}（PID {}）吗？",

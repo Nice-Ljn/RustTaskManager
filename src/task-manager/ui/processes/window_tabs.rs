@@ -11,15 +11,7 @@ use windows::Win32::{
 
 pub(super) fn report(id: ProcessId, hwnd: isize) -> io::Result<String> {
     let _process = crate::actions::live_process(id, 0)?;
-    let owner = || {
-        let mut pid = 0;
-        unsafe {
-            windows_sys::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(
-                hwnd as _, &mut pid,
-            )
-        };
-        pid == id.pid && pid != 0
-    };
+    let owner = || id.pid != 0 && crate::win::app_window::owner(hwnd as _) == id.pid;
     if !owner() {
         return Err(io::Error::other(crate::i18n::text("窗口已关闭")));
     }

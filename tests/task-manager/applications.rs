@@ -48,6 +48,34 @@ fn process(pid: u32, parent: u32, name: &str, key: &str, window: bool) -> Proces
 }
 
 #[test]
+fn group_power_uses_the_busiest_accelerators_and_divides_combined_ticks_once() {
+    let mut children = [
+        process(10, 0, "host", "A!B", true),
+        process(11, 10, "worker", "A!B", false),
+    ];
+    for (p, gpu) in children.iter_mut().zip([20., 80.]) {
+        p.power_scale = crate::model::power::Scale {
+            processors: 4,
+            uptime_ticks: Some(100),
+        };
+        p.cpu_time = Some(70);
+        p.gpu = Some(gpu);
+        p.disk_activity = Some(10.);
+    }
+    let mut apps = Applications::default();
+    apps.rebuild(
+        &mut Vec::new(),
+        &children,
+        Sort::default(),
+        "",
+        false,
+        &[false; 3],
+    );
+    let group = &apps.items[0].summary;
+    assert_eq!((group.power, group.power_trend), (Some(18.), Some(13.)));
+}
+
+#[test]
 fn same_host_different_registered_apps_keep_their_names_and_members() {
     let mut a = process(10, 0, "host.exe", "Vendor!A", true);
     a.display_name = Some("示例设置".into());
@@ -286,4 +314,82 @@ fn system_components_and_their_descendants_do_not_merge_into_an_app() {
     assert_eq!(apps.items[0].members, [0]);
     assert!(rows.contains(&Row::Group(Group::Background, 1)));
     assert!(rows.contains(&Row::Group(Group::System, 1)));
+}
+
+#[test]
+fn independent_browser_trees_own_their_renderers_regardless_of_snapshot_order() {
+    let path = r"C:\Browser\chrome.exe";
+    for second_id in [path, "Chrome.Profile.B"] {
+        let mut snapshot = [
+            process(10, 1, "chrome.exe", path, true),
+            process(20, 1, "chrome.exe", second_id, true),
+            process(30, 10, "chrome.exe", path, false),
+            process(40, 20, "chrome.exe", path, false),
+            process(50, 40, "chrome.exe", path, false),
+            process(60, 1, "chrome.exe", path, false),
+        ];
+        // Also exercise a grandchild enumerated before its parent.
+        for _ in 0..2 {
+            let mut apps = Applications::default();
+            let mut rows = Vec::new();
+            apps.rebuild(
+                &mut rows,
+                &snapshot,
+                Sort::default(),
+                "50",
+                true,
+                &[false; 3],
+            );
+            assert_eq!(apps.items.len(), 2);
+            let mut groups = apps
+                .items
+                .iter()
+                .map(|app| {
+                    let mut pids: Vec<_> =
+                        app.members.iter().map(|&i| snapshot[i].id.pid).collect();
+                    pids.sort_unstable();
+                    (app.summary.id.pid, app.summary.memory, pids)
+                })
+                .collect::<Vec<_>>();
+            groups.sort_unstable();
+            assert_eq!(
+                groups,
+                [
+                    (10, Some(20), vec![10, 30]),
+                    (20, Some(30), vec![20, 40, 50])
+                ]
+            );
+            assert!(
+                matches!(&rows[..], [Row::Group(Group::App, 1), Row::Application(a), Row::Child(i)]
+                    if apps.items[*a].summary.id.pid == 20 && snapshot[*i].id.pid == 50)
+            );
+            snapshot.reverse();
+        }
+    }
+}
+
+#[test]
+fn classic_app_ids_group_registered_members_and_separate_other_app_trees() {
+    let mut records = [
+        process(21, 1, "host.exe", "Vendor.Profile", true),
+        process(23, 1, "host.exe", "Vendor.Profile", true),
+        process(30, 1, "worker.exe", "Vendor.Profile", false),
+        process(40, 21, "host.exe", "Vendor.SideApp", false),
+        process(45, 40, "helper.exe", r"C:\helper.exe", false),
+        process(50, 21, "host.exe", "Vendor.Profile", false),
+    ];
+    records[5].session = Some(2);
+    let mut apps = Applications::default();
+    for _ in 0..2 {
+        let mut rows = Vec::new();
+        apps.rebuild(&mut rows, &records, Sort::default(), "", true, &[false; 3]);
+        assert_eq!(apps.items.len(), 1);
+        let app = &apps.items[0];
+        assert_eq!(app.summary.id.pid, 21);
+        let mut pids: Vec<_> = app.members.iter().map(|&i| records[i].id.pid).collect();
+        pids.sort_unstable();
+        assert_eq!(pids, [21, 23, 30]);
+        assert!(rows.contains(&Row::Group(Group::Background, 3)));
+        records.reverse();
+    }
 }

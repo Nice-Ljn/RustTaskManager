@@ -20,6 +20,7 @@ fn service_host_labels_follow_active_services_and_reject_reused_pids() {
     let service = |s: &str| HostedService {
         name: s.into(),
         display: s.into(),
+        can_stop: false,
     };
     let names = HostNames {
         entries: HashMap::from([

@@ -1,10 +1,119 @@
 use super::{shell, wide};
-use std::{io, path::Path};
+use std::{
+    io,
+    path::{Component, Path, PathBuf},
+};
 use windows_sys::Win32::Foundation::HWND;
 
 pub enum HistoryLaunch {
     Opened,
     Choose(Vec<(String, String)>),
+}
+
+fn desktop_image(identity: &str) -> Option<PathBuf> {
+    if identity.eq_ignore_ascii_case("System") {
+        return Some(
+            crate::win::known_folder(&windows_sys::Win32::UI::Shell::FOLDERID_System)?
+                .join("ntoskrnl.exe"),
+        );
+    }
+    let path = PathBuf::from(crate::win::identity::shell_identity(identity)?);
+    path.is_absolute().then_some(path)
+}
+
+pub fn history_search(identity: &str, name: &str) -> String {
+    // Windows searches by image filename and display name, without the installation directory.
+    let image = desktop_image(identity);
+    match image
+        .as_deref()
+        .and_then(Path::file_name)
+        .and_then(|s| s.to_str())
+    {
+        Some(file) if !file.eq_ignore_ascii_case(name) && !name.is_empty() => {
+            format!("{file} {name}")
+        }
+        Some(file) => file.to_owned(),
+        None => name.to_owned(),
+    }
+}
+
+pub fn history_file(identity: &str) -> Option<PathBuf> {
+    if let Some(path) = desktop_image(identity) {
+        return path.is_file().then_some(path);
+    }
+    let id = identity
+        .strip_prefix("shell:AppsFolder\\")
+        .unwrap_or(identity);
+    if id.contains(['\\', '/']) || id.chars().any(char::is_control) {
+        return None;
+    }
+    let family;
+    let (family, app) = if let Some((family, app)) = id.split_once('!') {
+        (family, Some(app))
+    } else {
+        family = crate::win::identity::package_family(id)?;
+        (family.as_str(), None)
+    };
+    crate::win::identity::package_manifest(family, |folder, full, xml| {
+        if app.is_none() && !full.eq_ignore_ascii_case(id) {
+            return None;
+        }
+        let path = folder.join(manifest_executable(xml, app)?);
+        path.is_file().then_some(path)
+    })
+}
+
+fn manifest_executable(xml: &str, app: Option<&str>) -> Option<PathBuf> {
+    use quick_xml::{Reader, events::Event};
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().expand_empty_elements = true;
+    let mut stack = Vec::new();
+    let mut result: Option<PathBuf> = None;
+    loop {
+        match reader.read_event().ok()? {
+            Event::Start(tag) => {
+                let name = tag.local_name();
+                if name.as_ref() == b"Application"
+                    && stack.len() == 2
+                    && stack[0] == b"Package"
+                    && stack[1] == b"Applications"
+                {
+                    let attribute = |key: &[u8]| {
+                        tag.try_get_attribute(key)
+                            .ok()
+                            .flatten()?
+                            .decode_and_unescape_value(reader.decoder())
+                            .ok()
+                            .map(|v| v.into_owned())
+                    };
+                    if app.is_none_or(|id| {
+                        attribute(b"Id").is_some_and(|s| s.eq_ignore_ascii_case(id))
+                    }) {
+                        let path = PathBuf::from(attribute(b"Executable")?);
+                        if path.as_os_str().is_empty()
+                            || !path.components().all(|c| matches!(c, Component::Normal(_)))
+                            || result.as_ref().is_some_and(|previous| {
+                                !path.as_os_str().eq_ignore_ascii_case(previous.as_os_str())
+                            })
+                        {
+                            return None;
+                        }
+                        result = Some(path);
+                    }
+                }
+                if stack.len() >= 64 {
+                    return None;
+                }
+                stack.push(name.as_ref().to_vec());
+            }
+            Event::End(_) => {
+                stack.pop()?;
+            }
+            Event::Eof => return result,
+            Event::DocType(_) => return None,
+            _ => {}
+        }
+    }
 }
 
 pub fn open_history_app(window: HWND, identity: &str) -> io::Result<HistoryLaunch> {
