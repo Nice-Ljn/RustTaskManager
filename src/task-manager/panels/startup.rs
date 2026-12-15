@@ -91,7 +91,18 @@ pub struct Entry {
     pub disabled_at: Option<u64>,
     pub impact: Option<impact::Usage>,
     pub impact_error: Option<i32>,
+    pub children: Arc<[impact::BootProcess]>,
 }
+
+#[derive(Clone, Debug)]
+pub struct ItemId(Source, Arc<str>);
+
+impl PartialEq for ItemId {
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0 && self.1.eq_ignore_ascii_case(&other.1)
+    }
+}
+impl Eq for ItemId {}
 
 impl Entry {
     /// Identifies a packaged startup task for Shell artwork lookup.
@@ -108,7 +119,11 @@ impl Entry {
     }
 
     pub fn same_item(&self, other: &Self) -> bool {
-        self.source == other.source && self.key.eq_ignore_ascii_case(&other.key)
+        self.id() == other.id()
+    }
+
+    pub fn id(&self) -> ItemId {
+        ItemId(self.source, self.key.clone())
     }
 }
 
@@ -227,6 +242,7 @@ fn run_entries(source: Source, entries: &mut Vec<Entry>) {
             package_runtime: None,
             impact: None,
             impact_error: None,
+            children: Arc::default(),
         });
     });
 }
@@ -288,6 +304,7 @@ fn folder_entries(source: Source, entries: &mut Vec<Entry>) {
             package_runtime: None,
             impact: None,
             impact_error: None,
+            children: Arc::default(),
         });
     }
 }
@@ -346,6 +363,7 @@ fn package_entries(entries: &mut Vec<Entry>) {
                 package_runtime,
                 impact: None,
                 impact_error: None,
+                children: Arc::default(),
             });
         });
     });

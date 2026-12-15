@@ -147,6 +147,48 @@ fn windows_update_filter_sort_and_switch_pages_using_live_samples() {
         app.state.borrow().snapshot.time != first
     });
 
+    // The actual report control returns widths in physical pixels. Save once at
+    // 96 DPI, then restore on scaled displays without overwriting the saved DIP width.
+    let widths = Window(unsafe {
+        CreateWindowExW(
+            0,
+            WC_LISTVIEWW,
+            null(),
+            WS_CHILD | LVS_REPORT,
+            0,
+            0,
+            500,
+            120,
+            window.0,
+            null_mut(),
+            app.instance,
+            null(),
+        )
+    });
+    assert!(!widths.0.is_null());
+    for i in 0..2 {
+        let column = LVCOLUMNW {
+            mask: LVCF_WIDTH,
+            cx: 80,
+            ..Default::default()
+        };
+        send(
+            widths.0,
+            LVM_INSERTCOLUMNW,
+            i,
+            &column as *const _ as LPARAM,
+        );
+    }
+    let mut grid = layout_settings::Grid::default();
+    grid.apply(widths.0, Page::Settings, [4, 9].into_iter(), 96);
+    send(widths.0, LVM_SETCOLUMNWIDTH, 1, 214);
+    grid.save(96);
+    for (dpi, expected) in [(144, 321), (192, 428), (96, 214)] {
+        grid.apply(widths.0, Page::Settings, [4, 9].into_iter(), dpi);
+        assert_eq!(send(widths.0, LVM_GETCOLUMNWIDTH, 1, 0), expected);
+        grid.save(dpi);
+    }
+    drop(widths);
     let header = send(c.list, LVM_GETHEADER, 0, 0) as HWND;
     let mut bounds = RECT::default();
     assert_ne!(unsafe { GetClientRect(header, &mut bounds) }, 0);
@@ -377,6 +419,54 @@ fn windows_update_filter_sort_and_switch_pages_using_live_samples() {
         usize::from(DEVICES) | (LBN_SELCHANGE as usize) << 16,
         c.devices as LPARAM,
     );
+    app.command(DEVICES, LBN_DBLCLK as u16);
+    assert!(visible(c.devices));
+    for hidden in [
+        c.graph,
+        c.navigation,
+        c.details,
+        c.run,
+        c.heading,
+        c.device_title,
+    ] {
+        assert!(!visible(hidden));
+    }
+    assert_eq!(send(c.devices, LB_GETCURSEL, 0, 0), 1);
+    app.command(SIDEBAR_GRAPHS, 0);
+    assert_eq!(
+        crate::panels::preferences::read_view("SidebarGraphsV1"),
+        [0]
+    );
+    app.command(SIDEBAR_GRAPHS, 0);
+    let full_position = crate::panels::preferences::read_view("WindowPlacementV1");
+    let dpi = app.dpi();
+    unsafe {
+        SetWindowPos(
+            window.0,
+            null_mut(),
+            0,
+            0,
+            scale(320, dpi),
+            scale(180, dpi),
+            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }
+    assert!(app.client().right < scale(MIN_CLIENT.0, dpi));
+    app.command(SIDEBAR_SUMMARY, 0);
+    assert!(app.client().right >= scale(MIN_CLIENT.0, dpi));
+    assert!(app.client().bottom >= scale(MIN_CLIENT.1, dpi));
+    assert_eq!(
+        crate::panels::preferences::read_view("WindowPlacementV1"),
+        full_position
+    );
+    assert_ne!(
+        crate::panels::preferences::read_view("SummaryWindowPlacementV1"),
+        full_position
+    );
+    assert!(visible(c.devices) && visible(c.graph) && visible(c.navigation));
+    app.command(SUMMARY, 0);
+    assert!(visible(c.graph) && !visible(c.devices) && !visible(c.navigation));
+    app.command(SUMMARY, 0);
     let memory = win::window_text(c.details);
     assert!(memory.contains("已压缩"));
     assert!(memory.contains("已提交") && memory.contains("提交上限"));
@@ -553,9 +643,10 @@ fn windows_update_filter_sort_and_switch_pages_using_live_samples() {
     assert_ne!(app.state.borrow().snapshot.time, frozen_time);
     assert!(app.pending_list.borrow().is_none());
     go_to(Page::History);
-    wait_for(Duration::from_secs(20), || {
-        app.state.borrow().snapshot.panel.matches(Page::History)
-    });
+    wait_for(
+        Duration::from_secs(20),
+        || matches!(&app.state.borrow().snapshot.panel, crate::panels::PanelData::History(h) if !h.loading_usage),
+    );
     assert!(win::window_text(c.status).contains("当前用户"));
     assert!(win::window_text(c.status).contains("Windows 系统历史"));
     assert!(visible(c.end));
@@ -598,19 +689,48 @@ fn windows_update_filter_sort_and_switch_pages_using_live_samples() {
     app.command(165, 0);
     wait_for(
         Duration::from_secs(20),
-        || matches!(&app.state.borrow().snapshot.panel, crate::panels::PanelData::History(h) if h.mode == crate::panels::history::Mode::System),
+        || matches!(&app.state.borrow().snapshot.panel, crate::panels::PanelData::History(h) if h.mode == crate::panels::history::Mode::System && !h.loading_usage),
     );
+    let cached_history_rows = send(c.table, LVM_GETITEMCOUNT, 0, 0);
 
     go_to(Page::Startup);
     wait_for(Duration::from_secs(20), || {
         app.state.borrow().snapshot.panel.matches(Page::Startup)
     });
     assert!(win::window_text(c.status).contains("启动项"));
+    let startup_rows = send(c.table, LVM_GETITEMCOUNT, 0, 0);
+    go_to(Page::Performance);
+    go_to(Page::History);
+    assert_eq!(send(c.table, LVM_GETITEMCOUNT, 0, 0), cached_history_rows);
+    assert!(
+        matches!(&app.state.borrow().snapshot.panel, crate::panels::PanelData::History(h) if !h.loading_usage)
+    );
+    app.command(REFRESH, 0);
+    assert_eq!(send(c.table, LVM_GETITEMCOUNT, 0, 0), cached_history_rows);
+    go_to(Page::Startup);
+    assert!(app.state.borrow().snapshot.panel.matches(Page::Startup));
+    assert_eq!(send(c.table, LVM_GETITEMCOUNT, 0, 0), startup_rows);
+    app.command(REFRESH, 0);
+    assert_eq!(send(c.table, LVM_GETITEMCOUNT, 0, 0), startup_rows);
     go_to(Page::Users);
     wait_for(Duration::from_secs(20), || {
         app.state.borrow().snapshot.panel.matches(Page::Users)
     });
     assert!(win::window_text(c.status).contains("用户会话"));
+    if let crate::panels::PanelData::Users(users) = &app.state.borrow().snapshot.panel
+        && let Some(current) = crate::panels::sessions::current_session()
+        && let Some(user) = users.iter().find(|user| user.id == current)
+    {
+        assert!(!crate::panels::sessions::can_switch_account(user));
+        let mut stale = user.clone();
+        stale.logon_time = None;
+        assert_eq!(
+            crate::panels::sessions::switch_account(&stale)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::NotFound,
+        );
+    }
     app.change_preferences(|p| p.rate = Rate::Paused);
     let before = app.state.borrow().snapshot.time;
     app.change_preferences(|p| p.full_account_name = true);
@@ -684,6 +804,12 @@ fn windows_update_filter_sort_and_switch_pages_using_live_samples() {
         (249, "操作系统上下文"),
         (250, "专用 NPU 内存"),
         (251, "共享 NPU 内存"),
+        (252, "隔离"),
+        (253, "电源节流"),
+        (254, "扩展控制流保护"),
+        (255, "平台"),
+        (262, "企业上下文"),
+        (263, "作业对象 ID"),
     ] {
         app.command(command, 0);
         assert_eq!(send(detail_header, HDM_GETITEMCOUNT, 0, 0), before + 1);
@@ -694,16 +820,13 @@ fn windows_update_filter_sort_and_switch_pages_using_live_samples() {
             cchTextMax: text.len() as i32,
             ..Default::default()
         };
-        assert_ne!(
-            send(
-                c.table,
-                LVM_GETCOLUMNW,
-                before as usize,
-                &mut column as *mut _ as LPARAM
-            ),
-            0
+        assert!(
+            (0..=before as usize).any(|i| {
+                send(c.table, LVM_GETCOLUMNW, i, &mut column as *mut _ as LPARAM) != 0
+                    && win::from_wide(&text) == expected
+            }),
+            "{expected} should appear in the native Details order"
         );
-        assert_eq!(win::from_wide(&text), expected);
         app.command(command, 0);
     }
     assert!(
@@ -899,6 +1022,98 @@ fn windows_update_filter_sort_and_switch_pages_using_live_samples() {
     assert!(!app.diagnostic_prompt.borrow().can_request(true, false));
     assert!(!win::window_text(c.status).contains("解析失败"));
     assert_eq!(app.elevated, actions::elevation::is_elevated().unwrap());
+}
+
+#[test]
+fn go_to_details_selects_the_process_across_filters_sort_and_refresh() {
+    let app = Box::new(App::new(
+        unsafe { GetModuleHandleW(null()) },
+        Preferences::default(),
+    ));
+    let _window = Window(create_window(&app).unwrap());
+    let c = app.controls.get().unwrap();
+    let id = ProcessId {
+        pid: 1_000_001,
+        started: 42,
+    };
+    let query = "Wanted";
+    app.state.borrow_mut().snapshot.processes = vec![
+        Process {
+            id,
+            name: "zzz.exe".into(),
+            display_name: Some("Wanted window".into()),
+            ..Default::default()
+        },
+        Process {
+            id: ProcessId {
+                pid: 1_000_002,
+                started: 43,
+            },
+            name: "wanted.exe".into(),
+            ..Default::default()
+        },
+        Process {
+            id: ProcessId {
+                pid: 1_000_003,
+                started: 44,
+            },
+            name: "other.exe".into(),
+            ..Default::default()
+        },
+    ];
+    app.switch_page(Page::Processes);
+    win::set_text(c.search, query);
+    processes::refresh(&app, Some(id), true);
+    app.command(tables::GOTO_DETAILS, 0);
+    let selected_id = || tables::selected_process(&app).map(|p| p.id);
+    let rows = || send(c.table, LVM_GETITEMCOUNT, 0, 0);
+    assert_eq!(app.state.borrow().page, Page::Details);
+    assert_eq!(win::window_text(c.search), query);
+    assert_eq!((selected_id(), rows()), (Some(id), 2));
+    let index = processes::selected_index(c.table).unwrap();
+    let click = NMLISTVIEW {
+        iSubItem: 0,
+        ..Default::default()
+    };
+    tables::notify(&app, LVN_COLUMNCLICK, &click as *const _ as LPARAM);
+    assert_ne!(processes::selected_index(c.table).unwrap(), index);
+    assert_eq!(selected_id(), Some(id));
+    let selected = tables::selection(&app);
+    tables::refresh(&app, selected.as_ref(), false);
+    assert_eq!(selected_id(), Some(id));
+    app.switch_page(Page::Processes);
+    assert_eq!(win::window_text(c.search), query);
+    app.switch_page(Page::Details);
+    assert_eq!((selected_id(), rows()), (None, 1));
+
+    app.show_details(id);
+    win::set_text(c.search, "wanted.exe");
+    assert_eq!((selected_id(), rows()), (None, 1));
+    win::set_text(c.search, "");
+    app.show_details(id);
+    assert_eq!((selected_id(), rows()), (Some(id), 3));
+    win::set_text(c.search, query);
+    app.show_details(id);
+    let selected = tables::selection(&app);
+    app.state.borrow_mut().snapshot.processes[0].id.started += 1;
+    tables::refresh(&app, selected.as_ref(), false);
+    assert_eq!((selected_id(), rows()), (None, 1));
+
+    let new_id = app.state.borrow().snapshot.processes[0].id;
+    app.state.borrow_mut().snapshot.panel =
+        crate::panels::PanelData::Services(vec![crate::panels::services::Service {
+            name: "WantedService".into(),
+            description: "fixture".into(),
+            pid: new_id.pid,
+            state: 4,
+            controls: 0,
+            group: None,
+        }]);
+    app.switch_page(Page::Services);
+    processes::select(c.table, 0, false);
+    assert!(tables::access_key(&app, b'D'));
+    assert_eq!(selected_id(), Some(new_id));
+    assert_eq!(win::window_text(c.search), query);
 }
 
 #[test]

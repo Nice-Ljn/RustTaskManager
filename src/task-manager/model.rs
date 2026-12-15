@@ -69,6 +69,24 @@ impl Group {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Isolation {
+    None,
+    Silo,
+    AppContainer,
+    AgenticAppContainer,
+}
+
+impl Isolation {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::None => "",
+            Self::Silo => crate::i18n::text("接收器"),
+            Self::AppContainer | Self::AgenticAppContainer => "AppContainer",
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct Process {
     pub id: ProcessId,
@@ -77,15 +95,18 @@ pub struct Process {
     pub publisher: Option<Arc<str>>,
     pub command: Option<Arc<str>>,
     pub image: Option<Arc<str>>,
+    pub isolation: Option<Isolation>,
     pub services: Arc<[crate::panels::services::HostedService]>,
     pub npu: Option<f64>,
     pub npu_engine: Option<Arc<str>>,
+    pub power_scale: power::Scale,
     pub power: Option<f64>,
     pub power_trend: Option<f64>,
     pub desktop_shell: bool,
     pub group: Group,
     pub window: isize,
     pub windows: Vec<(isize, String)>,
+    pub shared_app_windows: bool,
     pub hung: bool,
     pub efficient: Option<bool>,
     pub suspended: Option<bool>,
@@ -120,7 +141,7 @@ impl Process {
 #[derive(Clone, Default)]
 pub struct ProcessDetails {
     pub package: Option<Arc<str>>,
-    pub shadow_stack: Option<bool>,
+    pub shadow_stack: Option<&'static str>,
     pub command: Option<Arc<str>>,
     pub path: Option<Arc<str>>,
     pub description: Option<Arc<str>>,
@@ -133,12 +154,16 @@ pub struct ProcessDetails {
     pub shared_commit: Option<u64>,
     pub dep: Option<bool>,
     pub in_job: Option<bool>,
+    pub job_id: Option<u32>,
+    pub xfg: Option<&'static str>,
+    pub enterprise: Option<std::borrow::Cow<'static, str>>,
     pub paged_pool: Option<u64>,
     pub nonpaged_pool: Option<u64>,
     pub page_faults: Option<u64>,
     pub page_fault_delta: Option<u64>,
     pub cycles: Option<u64>,
     pub cycle_delta: Option<u64>,
+    pub cycle_percent: Option<f64>,
     pub io: Option<ProcessIo>,
     pub gdi_objects: Option<u32>,
     pub user_objects: Option<u32>,
@@ -183,10 +208,11 @@ pub enum Column {
     PowerTrend,
     Npu,
     NpuEngine,
+    Isolation,
 }
 
 impl Column {
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 18] = [
         Self::Name,
         Self::Pid,
         Self::Status,
@@ -204,6 +230,7 @@ impl Column {
         Self::PowerTrend,
         Self::Npu,
         Self::NpuEngine,
+        Self::Isolation,
     ];
 
     pub fn title(self) -> &'static str {
@@ -221,10 +248,11 @@ impl Column {
             Self::Publisher => crate::i18n::text("发布者"),
             Self::ImageName => crate::i18n::text("进程名称"),
             Self::Command => crate::i18n::text("命令行"),
-            Self::Power => crate::i18n::text("电源使用情况（估算）"),
-            Self::PowerTrend => crate::i18n::text("电源使用情况趋势（估算）"),
+            Self::Power => crate::i18n::text("电源使用情况"),
+            Self::PowerTrend => crate::i18n::text("电源使用情况趋势"),
             Self::Npu => "NPU",
             Self::NpuEngine => crate::i18n::text("NPU 引擎"),
+            Self::Isolation => crate::i18n::text("隔离"),
         }
     }
 
@@ -236,7 +264,7 @@ impl Column {
             Self::Gpu => 83,
             Self::Status => 84,
             Self::Memory | Self::Disk | Self::Network => 102,
-            Self::Engine | Self::NpuEngine | Self::Kind => 128,
+            Self::Engine | Self::NpuEngine | Self::Kind | Self::Isolation => 128,
             Self::Publisher | Self::ImageName | Self::Power | Self::PowerTrend => 170,
             Self::Command => 340,
             Self::Npu => 83,
@@ -274,6 +302,7 @@ impl Sort {
                     | Column::Engine
                     | Column::NpuEngine
                     | Column::Kind
+                    | Column::Isolation
                     | Column::ImageName
                     | Column::Publisher
                     | Column::Command
@@ -299,6 +328,14 @@ impl Sort {
             Column::Network => return self.metric(left.network, right.network, left.id, right.id),
             Column::Gpu => return self.metric(left.gpu, right.gpu, left.id, right.id),
             Column::Kind => left.group.cmp(&right.group),
+            Column::Isolation => {
+                return self.metric(
+                    left.isolation.map(Isolation::label),
+                    right.isolation.map(Isolation::label),
+                    left.id,
+                    right.id,
+                );
+            }
             Column::ImageName => left.name.cmp(&right.name),
             Column::Publisher => {
                 return self.metric(
@@ -570,6 +607,7 @@ pub struct DiskInfo {
 
 pub struct NetworkInfo {
     pub link_type: &'static str,
+    pub hardware_interface: bool,
     pub name: Arc<str>,
     pub description: Arc<str>,
     pub receive_link: Option<u64>,

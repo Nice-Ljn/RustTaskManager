@@ -11,7 +11,7 @@ import time
 from pathlib import Path
 
 import probe
-from probe_io_parity import cells
+from probe_io_parity import cells, resource_units
 
 PHASE_SECONDS = 18
 WRITES_PER_SECOND = 16
@@ -67,7 +67,6 @@ def measure(app, window, folder):
     if "已暂停" in status or "4.0 秒" in status:
         raise RuntimeError("Use normal or high refresh speed for this 18-second workload")
     pid_col = titles.index("PID") if "PID" in titles else None
-    probe.send(window, probe.WM_COMMAND, 132)  # Switch the owned test window to percentages.
     writers = []
     pipes = []
     try:
@@ -147,7 +146,9 @@ def main():
         window = None
         try:
             window = probe.await_rows(app)
-            report = measure(app, window, Path(folder))
+            with resource_units(window) as set_percent:
+                set_percent(True)
+                report = measure(app, window, Path(folder))
         finally:
             if window:
                 probe.post_message(window, probe.WM_CLOSE, 0, 0)

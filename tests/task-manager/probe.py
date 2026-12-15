@@ -217,6 +217,56 @@ def measure_phases(window, handle, seconds):
     return report
 
 
+def panel_loading(status):
+    return status.startswith(
+        ("正在读取", "正在讀取", "正在采集", "正在採集", "Reading ", "Collecting ")
+    ) or any(
+        marker in status
+        for marker in (
+            "正在读取 Windows 使用量",
+            "正在讀取 Windows 使用量",
+            "Reading Windows usage",
+        )
+    )
+
+
+def measure_page_latency(window, first):
+    navigation, table, status = (child_window(window, item) for item in (100, 126, 115))
+
+    def visit(page):
+        start = time.perf_counter()
+        select_page(window, navigation, page)
+        initial_rows = send(table, LVM_GETITEMCOUNT)
+        rows = initial_rows
+        first_ms = None
+        while time.perf_counter() - start < 25:
+            if rows and first_ms is None:
+                first_ms = round((time.perf_counter() - start) * 1000, 1)
+            text = label(status)
+            if not panel_loading(text):
+                rows = send(table, LVM_GETITEMCOUNT)
+                complete_ms = round((time.perf_counter() - start) * 1000, 1)
+                return {
+                    "page": page,
+                    "immediate_rows": initial_rows,
+                    "first_rows_ms": complete_ms if rows and first_ms is None else first_ms,
+                    "complete_ms": complete_ms,
+                    "rows": rows,
+                    "status": text,
+                }
+            time.sleep(0.01)
+            rows = send(table, LVM_GETITEMCOUNT)
+        raise TimeoutError(f"Page {page} did not finish loading: {label(status)}")
+
+    pages = (2, 3) if first == "history" else (3, 2)
+    initial = [visit(page) for page in pages]
+    repeats = []
+    for _ in range(3):
+        visit(6)  # Let Services replace the last process snapshot before returning.
+        repeats.extend(visit(page) for page in pages)
+    return {"first": initial, "repeat": repeats}
+
+
 def measure(window, handle, pid, seconds, all_pages=True):
     navigation, edit, tasks, devices, table, status = (
         child_window(window, identifier) for identifier in (100, 103, 106, 107, 126, 115)
@@ -232,9 +282,7 @@ def measure(window, handle, pid, seconds, all_pages=True):
             deadline = time.monotonic() + 20
             while time.monotonic() < deadline:
                 text = label(status)
-                if not text.startswith(
-                    ("正在读取", "正在讀取", "正在采集", "Reading ", "Collecting ")
-                ):
+                if not panel_loading(text):
                     break
                 time.sleep(0.05)
             else:
@@ -297,6 +345,11 @@ def main():
     parser.add_argument("--seconds", type=float, default=60)
     parser.add_argument("--visible", action="store_true")
     parser.add_argument(
+        "--page-latency",
+        choices=("history", "startup"),
+        help="measure first rows, complete data and repeat visits, starting with this page",
+    )
+    parser.add_argument(
         "--phased",
         action="store_true",
         help="hidden idle, page switching and recovery memory/handle test",
@@ -312,11 +365,16 @@ def main():
         parser.error("--seconds must be positive")
     if args.phased and (args.two_pages or args.visible):
         parser.error("--phased must run hidden and cannot be combined with --two-pages")
+    if args.page_latency and (args.phased or args.two_pages or args.visible):
+        parser.error("--page-latency runs alone in a hidden window")
     startup = subprocess.STARTUPINFO()
     if not args.visible:
         startup.dwFlags |= subprocess.STARTF_USESHOWWINDOW
         startup.wShowWindow = subprocess.SW_HIDE
-    process = subprocess.Popen([str(args.exe.resolve(strict=True))], startupinfo=startup)
+    command = [str(args.exe.resolve(strict=True))]
+    if args.page_latency:
+        command.append("--page=0")
+    process = subprocess.Popen(command, startupinfo=startup)
     window = None
     handle = None
     try:
@@ -324,11 +382,12 @@ def main():
         handle = open_process(0x1000, False, process.pid)
         if not handle:
             raise ct.WinError(ct.get_last_error())
-        result = (
-            measure_phases(window, handle, args.seconds)
-            if args.phased
-            else measure(window, handle, process.pid, args.seconds, not args.two_pages)
-        )
+        if args.page_latency:
+            result = measure_page_latency(window, args.page_latency)
+        elif args.phased:
+            result = measure_phases(window, handle, args.seconds)
+        else:
+            result = measure(window, handle, process.pid, args.seconds, not args.two_pages)
         if args.report:
             args.report.parent.mkdir(parents=True, exist_ok=True)
             args.report.write_text(json.dumps(result, indent=2), encoding="utf-8")

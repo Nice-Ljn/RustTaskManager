@@ -14,6 +14,19 @@ fn live_details_read_the_current_process_command_and_counters() {
     assert!(metrics.extended.dpi_awareness.is_some());
     assert_eq!(metrics.extended.dep, Some(true));
     assert!(metrics.extended.in_job.is_some());
+    assert!(metrics.extended.xfg.is_some());
+    for (flags, label) in [
+        (0, "已禁用"),
+        (1, "仅限兼容模块"),
+        (3, "仅限兼容模块(审核模式)"),
+        (16, "所有模块"),
+        (19, "所有模块(审核模式)"),
+    ] {
+        assert_eq!(shadow_stack_label(flags), label);
+    }
+    assert_eq!(xfg_label(0x10), "已禁用");
+    assert_eq!(xfg_label(0x08), "已启用");
+    assert_eq!(xfg_label(0x19), "已启用(审核模式)");
     assert_eq!(
         metrics
             .extended
@@ -23,6 +36,7 @@ fn live_details_read_the_current_process_command_and_counters() {
         metrics.working_set
     );
     assert!(image_path(process).unwrap().ends_with(".exe"));
+    assert!(!immersive(process));
     let command = command_line(process).unwrap();
     assert!(command.contains("rust_task_manager"));
 }

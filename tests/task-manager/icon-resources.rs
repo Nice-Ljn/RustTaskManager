@@ -35,17 +35,16 @@ fn live_system_history_logos() {
         }
     }
     let _apartment = Apartment;
-    let mut history = crate::panels::history::Summary::default();
-    crate::panels::system_history::Cache::default().summarize(&mut history, false, None);
+    let history = crate::panels::system_history::Reader::default().read(false, &|_| {});
     assert_eq!(history.error, None);
     let mut packages = 0;
     let mut files = 0;
-    for row in history.entries {
+    for row in &history.entries {
         let packaged = package_family(&row.key).is_some();
         if !packaged && (files > 0 || shell_identity(&row.key).is_none()) {
             continue;
         }
-        if load_source(&Source::Identity(row.key), 144).is_some() {
+        if load_source(&Source::Identity(row.key.clone()), 144).is_some() {
             if packaged {
                 packages += 1;
             } else {

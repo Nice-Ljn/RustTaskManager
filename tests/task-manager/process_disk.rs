@@ -145,6 +145,20 @@ fn test_record() -> (Vec<u8>, ProcessId) {
 }
 
 #[test]
+fn job_id_requires_the_full_numeric_field_before_the_image_name() {
+    let (mut bytes, _) = test_record();
+    let extension = PROCESS_HEADER_BYTES + 2 * THREAD_RECORD_BYTES;
+    assert_eq!(disk_counters(&bytes).unwrap().1.job_id, None);
+    bytes.resize(extension + 0x164 + 4, 0);
+    bytes[extension + 0x160..extension + 0x164].copy_from_slice(&70001u32.to_le_bytes());
+    for (end, expected) in [(0x163, None), (0x164, Some(70001))] {
+        let name = bytes.as_ptr() as u64 + (extension + end) as u64;
+        bytes[0x40..0x48].copy_from_slice(&name.to_le_bytes());
+        assert_eq!(disk_counters(&bytes).unwrap().1.job_id, expected);
+    }
+}
+
+#[test]
 fn cpu_utility_uses_kernel_and_user_time_and_keeps_turbo_values() {
     let (mut entry, id) = test_record();
     entry[0x18..0x20].copy_from_slice(&1_000_000u64.to_le_bytes());
@@ -158,14 +172,35 @@ fn cpu_utility_uses_kernel_and_user_time_and_keeps_turbo_values() {
         &mut query.cpu_times,
     )
     .unwrap();
-    assert_eq!(query.cpu_times[&id], 210);
+    assert_eq!(query.cpu_times[&id].ticks, 210);
+    assert_eq!(query.cpu_times[&id].cycles, 1_000_000);
+    entry[8..16].copy_from_slice(&8192i64.to_le_bytes());
+    entry[0x90..0x98].copy_from_slice(&12288u64.to_le_bytes());
+    let (_, counters) = disk_counters(&entry).unwrap();
+    query.counters.insert(id, counters);
+    query.sampled_at = Some(Instant::now());
+    assert_eq!(query.working_sets(id), Some((12288, 8192)));
+    entry[8..16].copy_from_slice(&(-1i64).to_le_bytes());
+    assert_eq!(disk_counters(&entry).unwrap().1.private_working_set, None);
     assert!(query.utility(id, Some(125.0), Some(10)).is_none());
-    query.previous_cpu_times.insert(id, 110);
+    query.previous_cpu_times.insert(
+        id,
+        CpuAccounting {
+            ticks: 110,
+            cycles: 750_000,
+        },
+    );
+    assert_eq!(query.cycle_percent(id, 4), None);
+    query.cycle_span = Some(500_000);
+    assert_eq!(query.cycle_percent(id, 4), Some(12.5));
+    assert_eq!(query.cycle_percent(id, 0), None);
     query.busy_time = 190;
     assert_eq!(query.utility(id, Some(125.0), Some(10)), Some(62.5));
     assert_eq!(query.utility(id, None, Some(10)), None);
     assert_eq!(query.utility(id, Some(125.0), None), None);
-    query.previous_cpu_times.insert(id, 0);
+    query
+        .previous_cpu_times
+        .insert(id, CpuAccounting::default());
     assert_eq!(query.utility(id, Some(125.0), Some(10)), None);
 }
 
@@ -181,8 +216,8 @@ fn process_snapshot_reads_disk_totals_after_the_threads() {
     )
     .unwrap();
     assert_eq!(counters.len(), 1);
-    assert_eq!(counters[&id].bytes_in, 12_288);
-    assert_eq!(counters[&id].bytes_out, 24_576);
+    assert_eq!(counters[&id].disk.bytes_in, 12_288);
+    assert_eq!(counters[&id].disk.bytes_out, 24_576);
     let mut query = DiskQuery::load().unwrap();
     query.counters = counters;
     assert!(query.identity(id.pid).is_none());
@@ -258,6 +293,18 @@ fn live_process_snapshot_counts_direct_disk_reads_and_writes() {
     let pid = std::process::id();
     let id = *query.counters.keys().find(|id| id.pid == pid).unwrap();
     let before = query.sample(id).unwrap().0;
+    let mut in_job = 0;
+    unsafe {
+        assert_ne!(
+            windows_sys::Win32::System::JobObjects::IsProcessInJob(
+                windows_sys::Win32::System::Threading::GetCurrentProcess(),
+                std::ptr::null_mut(),
+                &mut in_job
+            ),
+            0
+        );
+    }
+    assert_eq!(query.job_id(id).map(|job| job != 0), Some(in_job != 0));
     let suffix = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()

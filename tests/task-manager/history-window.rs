@@ -117,7 +117,7 @@ fn live_system_history_reset_copy() {
 
     let folder = tempfile::tempdir().unwrap();
     let copy = folder.path().join("settings.json");
-    let source = settings_path().unwrap();
+    let source = task_manager_settings().unwrap();
     if source.exists() {
         fs::copy(source, &copy).unwrap();
     }

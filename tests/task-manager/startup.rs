@@ -1,6 +1,26 @@
 use super::*;
 use crate::win::wide;
 
+impl Entry {
+    pub(crate) fn fixture(name: &str, command: &str) -> Self {
+        Self {
+            source: Source::UserRun,
+            key: name.into(),
+            name: name.into(),
+            publisher: None,
+            command: command.into(),
+            path: None,
+            status: Status::Enabled,
+            package_state: None,
+            package_runtime: None,
+            disabled_at: None,
+            impact: None,
+            impact_error: None,
+            children: Arc::default(),
+        }
+    }
+}
+
 #[test]
 fn unsupported_missing_and_unreadable_tasks_are_not_offered_for_writes() {
     let kind = Some(targets::TaskKind::FullTrust);
@@ -49,6 +69,7 @@ fn comparison_reports_exact_measured_values_and_leaves_out_private_commands() {
             disk_bytes: 0,
         }),
         impact_error: None,
+        children: Arc::default(),
     };
     assert!(impact_report(std::iter::empty()).is_none());
     let unknown = Entry {
@@ -261,6 +282,7 @@ fn authorized_diagnostics_replace_access_errors_and_match_current_commands() {
         package_runtime: None,
         impact: None,
         impact_error: Some(5),
+        children: Arc::default(),
     }];
     diagnostics.apply(&mut entries);
     assert_eq!(entries[0].impact_level(), Some(2));
@@ -331,6 +353,7 @@ fn changing_startup_status_keeps_the_registered_command() {
         package_runtime: None,
         impact: None,
         impact_error: None,
+        children: Arc::default(),
     };
     let change_fixture = |entry: &Entry, enabled| {
         let exists = registered_command_matches(
@@ -377,6 +400,7 @@ fn running_matches_the_resolved_shortcut_target_arguments_and_current_session() 
         package_runtime: None,
         impact: None,
         impact_error: None,
+        children: Arc::default(),
     };
     let mut running_process = Process {
         name: "App.exe".into(),

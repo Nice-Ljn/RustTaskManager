@@ -83,11 +83,44 @@ pub(super) enum Field {
     OsContext,
     DedicatedNpu,
     SharedNpu,
+    Isolation,
+    PowerThrottling,
+    ExtendedControlFlowGuard,
+    Platform,
+    EnterpriseContext,
+    JobId,
 }
 
 impl Field {
-    pub(super) fn title(self) -> &'static str {
+    pub(super) fn title(self, page: Page) -> &'static str {
         use Field::*;
+        if page == Page::Details {
+            let label = match self {
+                PackageName => "程序包名称",
+                Cycles => "周期",
+                WorkingSet => "工作集(内存)",
+                PeakWorkingSet => "峰值工作集(内存)",
+                WorkingSetDelta => "工作集增量(内存)",
+                PrivateMemory => "内存(活动的专用工作集)",
+                PrivateWorkingSet => "内存(专用工作集)",
+                SharedWorkingSet => "内存(共享工作集)",
+                PagedPool => "分页缓冲池",
+                NonpagedPool => "非分页缓冲池",
+                Priority => "基本优先级",
+                UserObjects => "用户对象",
+                IoReads => "I/O 读取",
+                IoWrites => "I/O 写入",
+                IoOther => "I/O 其他",
+                ImagePath => "路径名称",
+                Elevated => "特权",
+                ShadowStack => "硬件强制实施的堆栈保护",
+                Command => "命令行",
+                _ => "",
+            };
+            if !label.is_empty() {
+                return crate::i18n::text(label);
+            }
+        }
         match self {
             Name => crate::i18n::text("名称"),
             Pid => "PID",
@@ -158,6 +191,12 @@ impl Field {
             SharedWorkingSet => crate::i18n::text("可共享工作集"),
             SharedCommit => crate::i18n::text("共享提交"),
             Dep => crate::i18n::text("数据执行保护"),
+            Isolation => crate::i18n::text("隔离"),
+            PowerThrottling => crate::i18n::text("电源节流"),
+            ExtendedControlFlowGuard => crate::i18n::text("扩展控制流保护"),
+            Platform => crate::i18n::text("平台"),
+            EnterpriseContext => crate::i18n::text("企业上下文"),
+            JobId => crate::i18n::text("作业对象 ID"),
             InJob => crate::i18n::text("作业对象"),
             PackageName => crate::i18n::text("包全名"),
             ShadowStack => crate::i18n::text("硬件强制堆栈保护"),
@@ -165,12 +204,24 @@ impl Field {
         }
     }
 
-    pub(super) fn width(self) -> i32 {
+    pub(super) fn details_order(self) -> usize {
+        WINDOWS_DETAILS
+            .iter()
+            .position(|(field, _)| *field == self)
+            .unwrap_or(usize::MAX)
+    }
+
+    pub(super) fn width(self, page: Page) -> i32 {
+        if page == Page::Details
+            && let Some((_, width)) = WINDOWS_DETAILS.get(self.details_order())
+        {
+            return *width;
+        }
         use Field::*;
         match self {
             Name => 196,
             Description | Command | ImagePath | PackageName => 292,
-            ShadowStack => 150,
+            ShadowStack | ExtendedControlFlowGuard | EnterpriseContext => 150,
             DisabledAt => 160,
             Publisher | Owner | OsContext | DedicatedNpu | SharedNpu => 174,
             Status | Source | Client | GpuEngine | NpuEngine => 126,
@@ -185,7 +236,8 @@ impl Field {
         use Field::*;
         matches!(
             self,
-            Pid | Cpu
+            Pid | JobId
+                | Cpu
                 | CpuTime
                 | PrivateMemory
                 | WorkingSet
@@ -271,12 +323,77 @@ pub(super) fn columns(page: Page) -> &'static [Field] {
             Session,
             SessionId,
             Client,
+            Gpu,
+            GpuEngine,
+            Npu,
+            NpuEngine,
         ],
         Page::Details => &[Name, Pid, Status, Owner, Cpu, PrivateMemory, Architecture],
         Page::Services => &[Name, Pid, Description, Status, ServiceGroup],
         _ => &[],
     }
 }
+
+// WdcDefaultSettings_Isolation_WithNpu stores the default order and widths in DIP.
+// Persisted Rust visibility bits remain independent of these positions.
+pub(super) const WINDOWS_DETAILS: &[(Field, i32)] = &[
+    (Field::Name, 100),
+    (Field::PackageName, 100),
+    (Field::Pid, 50),
+    (Field::Status, 80),
+    (Field::Owner, 80),
+    (Field::SessionId, 50),
+    (Field::JobId, 50),
+    (Field::Cpu, 40),
+    (Field::CpuUtility, 40),
+    (Field::CpuTime, 80),
+    (Field::Cycles, 60),
+    (Field::WorkingSet, 80),
+    (Field::PeakWorkingSet, 80),
+    (Field::WorkingSetDelta, 50),
+    (Field::PrivateMemory, 80),
+    (Field::PrivateWorkingSet, 80),
+    (Field::SharedWorkingSet, 80),
+    (Field::Commit, 80),
+    (Field::PagedPool, 80),
+    (Field::NonpagedPool, 80),
+    (Field::PageFaults, 80),
+    (Field::PageFaultDelta, 40),
+    (Field::Priority, 80),
+    (Field::Handles, 35),
+    (Field::Threads, 35),
+    (Field::UserObjects, 35),
+    (Field::GdiObjects, 35),
+    (Field::IoReads, 80),
+    (Field::IoWrites, 80),
+    (Field::IoOther, 80),
+    (Field::IoReadBytes, 50),
+    (Field::IoWriteBytes, 50),
+    (Field::IoOtherBytes, 50),
+    (Field::ImagePath, 120),
+    (Field::Command, 120),
+    (Field::OsContext, 80),
+    (Field::Platform, 60),
+    (Field::Architecture, 80),
+    (Field::Elevated, 80),
+    (Field::Virtualization, 120),
+    (Field::Description, 50),
+    (Field::Dep, 120),
+    (Field::EnterpriseContext, 120),
+    (Field::DpiAwareness, 50),
+    (Field::PowerThrottling, 80),
+    (Field::Gpu, 80),
+    (Field::GpuEngine, 80),
+    (Field::DedicatedGpu, 60),
+    (Field::SharedGpu, 80),
+    (Field::ShadowStack, 200),
+    (Field::ExtendedControlFlowGuard, 200),
+    (Field::Isolation, 200),
+    (Field::Npu, 80),
+    (Field::NpuEngine, 80),
+    (Field::DedicatedNpu, 60),
+    (Field::SharedNpu, 80),
+];
 
 pub(super) const EXTRA_DETAILS: &[Field] = &[
     Field::CpuTime,
@@ -331,12 +448,19 @@ pub(super) const EXTRA_DETAILS: &[Field] = &[
     Field::OsContext,
     Field::DedicatedNpu,
     Field::SharedNpu,
+    Field::Isolation,
+    Field::PowerThrottling,
+    Field::ExtendedControlFlowGuard,
+    Field::Platform,
+    Field::EnterpriseContext,
+    Field::JobId,
 ];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Row {
     Item(usize),
     UserProcess(usize),
+    StartupProcess(usize, usize),
 }
 
 impl Row {
@@ -346,6 +470,16 @@ impl Row {
                 Record::Process(snapshot.processes.get(index)?, true)
             }
             Self::UserProcess(_) => return None,
+            Self::StartupProcess(parent, child) => {
+                let PanelData::Startup(entries) = &snapshot.panel else {
+                    return None;
+                };
+                let entry = entries.get(parent)?;
+                if page != Page::Startup {
+                    return None;
+                }
+                Record::StartupProcess(entry, entry.children.get(child)?, snapshot)
+            }
             Self::Item(index) => match &snapshot.panel {
                 _ if page == Page::Details => {
                     Record::Process(snapshot.processes.get(index)?, false)
@@ -372,6 +506,11 @@ impl Row {
 pub(super) enum Record<'a> {
     History(&'a history::Entry, history::Mode),
     Startup(&'a startup::Entry, Option<bool>),
+    StartupProcess(
+        &'a startup::Entry,
+        &'a startup::impact::BootProcess,
+        &'a Snapshot,
+    ),
     User(&'a sessions::User),
     Process(&'a Process, bool),
     Service(&'a services::Service),
@@ -382,6 +521,7 @@ impl<'a> Record<'a> {
         match self {
             Self::History(row, _) => &row.name,
             Self::Startup(row, _) => &row.name,
+            Self::StartupProcess(_, child, _) => &child.image.name,
             Self::User(row) => &row.name,
             Self::Process(row, _) => &row.name,
             Self::Service(row) => &row.name,
@@ -391,6 +531,7 @@ impl<'a> Record<'a> {
     pub(super) fn ordinal(&self) -> (u32, u64) {
         match self {
             Self::Process(row, _) => (row.id.pid, row.id.started),
+            Self::StartupProcess(_, child, _) => (child.id.pid, child.id.started),
             Self::User(row) => (row.id, 0),
             Self::Service(row) => (row.pid, 0),
             _ => (0, 0),
@@ -415,6 +556,11 @@ impl<'a> Record<'a> {
                 contains(&row.command)
                     || row.publisher.as_deref().is_some_and(contains)
                     || contains(row.status.title())
+            }
+            Self::StartupProcess(_, child, _) => {
+                Some(child.id.pid) == pid
+                    || contains(&child.command)
+                    || child.image.publisher.as_deref().is_some_and(contains)
             }
             Self::User(row) => {
                 Some(row.id) == pid || contains(&row.session) || contains(&row.client)
@@ -468,13 +614,28 @@ impl<'a> Record<'a> {
                     },
                 )
             }
-            (Self::Startup(_, value), RunningNow) => optional(value, |v| {
-                Text(if v {
-                    crate::i18n::text("是")
-                } else {
-                    crate::i18n::text("否")
-                })
-            }),
+            (Self::Startup(_, value), RunningNow) => yes_no(value),
+            (Self::StartupProcess(_, child, snapshot), RunningNow) => yes_no(
+                snapshot
+                    .time
+                    .filter(|_| !snapshot.process_error)
+                    .and_then(|_| child.running(&snapshot.processes)),
+            ),
+            (Self::StartupProcess(_, child, _), Name) => Text(&child.image.name),
+            (Self::StartupProcess(_, child, _), Publisher) => {
+                optional(child.image.publisher.as_deref(), Text)
+            }
+            (Self::StartupProcess(_, child, _), StartupImpact) => {
+                Value::Impact(Some(child.usage.level()))
+            }
+            (Self::StartupProcess(_, child, _), StartupCpu) => {
+                Value::StartupCpu(child.usage.cpu_us)
+            }
+            (Self::StartupProcess(_, child, _), StartupDisk) => {
+                Value::StartupDisk(child.usage.disk_bytes)
+            }
+            (Self::StartupProcess(_, child, _), Command) => Text(&child.command),
+            (Self::StartupProcess(..), Status | Source | DisabledAt) => Text(""),
             (Self::Startup(row, _), Name) => Text(&row.name),
             (Self::Startup(row, _), Publisher) => optional(row.publisher.as_deref(), Text),
             (Self::Startup(row, _), Status) => Text(row.status.title()),
@@ -495,6 +656,10 @@ impl<'a> Record<'a> {
             (Self::User(row), PrivateMemory) => optional(row.memory, Bytes),
             (Self::User(row), Disk) => optional(row.disk, Value::Transfer),
             (Self::User(row), Network) => optional(row.network, Value::Network),
+            (Self::User(row), Gpu) => optional(row.gpu.percent, Value::Percent),
+            (Self::User(row), GpuEngine) => optional(row.gpu.engine.as_deref(), Text),
+            (Self::User(row), Npu) => optional(row.npu.percent, Value::Percent),
+            (Self::User(row), NpuEngine) => optional(row.npu.engine.as_deref(), Text),
             (Self::User(row), Session) => nonempty(&row.session),
             (Self::User(row), SessionId) => Integer(row.id.into()),
             (Self::User(row), Client) => nonempty(&row.client),
@@ -533,6 +698,29 @@ impl<'a> Record<'a> {
                     crate::i18n::text("已禁用")
                 })
             }),
+            (Self::Process(row, _), Isolation) => {
+                Text(row.isolation.map_or("", |isolation| isolation.label()))
+            }
+            (Self::Process(row, _), PowerThrottling) => optional(row.efficient, |on| {
+                Text(crate::i18n::text(if on {
+                    "已启用"
+                } else {
+                    "已禁用"
+                }))
+            }),
+            (Self::Process(row, _), Platform) => optional(
+                row.architecture.and_then(|arch| match arch {
+                    "x86" | "ARM32" => Some(crate::i18n::text("32 位")),
+                    "x64" | "ARM64" => Some(crate::i18n::text("64 位")),
+                    _ => None,
+                }),
+                Text,
+            ),
+            (Self::Process(row, _), JobId) => optional(row.details.job_id.map(u64::from), Integer),
+            (Self::Process(row, _), ExtendedControlFlowGuard) => optional(row.details.xfg, Text),
+            (Self::Process(row, _), EnterpriseContext) => {
+                optional(row.details.enterprise.as_deref(), Text)
+            }
             (Self::Process(row, _), InJob) => optional(row.details.in_job, |v| {
                 Text(if v {
                     crate::i18n::text("是")
@@ -558,13 +746,7 @@ impl<'a> Record<'a> {
 
             (Self::Process(row, _), Command) => optional(row.details.command.as_deref(), Text),
             (Self::Process(row, _), Protection) => optional(row.details.protection, Text),
-            (Self::Process(row, _), ShadowStack) => optional(row.details.shadow_stack, |v| {
-                Text(if v {
-                    crate::i18n::text("已启用")
-                } else {
-                    crate::i18n::text("已禁用")
-                })
-            }),
+            (Self::Process(row, _), ShadowStack) => optional(row.details.shadow_stack, Text),
             (Self::Process(row, _), PackageName) => optional(row.details.package.as_deref(), Text),
             (Self::Process(row, _), TotalGpuMemory) => optional(
                 row.details
@@ -596,7 +778,7 @@ impl<'a> Record<'a> {
             (Self::Process(row, _), PageFaultDelta) => {
                 optional(row.details.page_fault_delta, Integer)
             }
-            (Self::Process(row, _), Cycles) => optional(row.details.cycles, Integer),
+            (Self::Process(row, _), Cycles) => optional(row.details.cycle_percent, Value::Percent),
             (Self::Process(row, _), CycleDelta) => optional(row.details.cycle_delta, Integer),
             (Self::Process(row, _), IoReads) => {
                 optional(row.details.io.map(|io| io.reads), Integer)
@@ -648,36 +830,50 @@ impl<'a> Record<'a> {
         }
     }
 
-    pub(super) fn target(self) -> Target {
+    pub(super) fn target(self, snapshot: &Snapshot) -> Target {
         match self {
-            Self::History(row, _) => Target::History(row.key.clone(), row.local()),
+            Self::History(row, _) => Target::History(row.clone()),
             Self::Startup(row, _) => Target::Startup(row.clone()),
+            Self::StartupProcess(parent, child, _) => {
+                Target::StartupProcess(parent.id(), child.clone())
+            }
             Self::User(row) => Target::User(row.clone()),
             Self::Process(row, _) => Target::Process(Box::new(row.clone())),
-            Self::Service(row) => Target::Service(row.clone()),
+            Self::Service(row) => Target::Service(
+                row.clone(),
+                snapshot
+                    .processes
+                    .iter()
+                    .find(|p| row.pid != 0 && p.id.pid == row.pid)
+                    .map(|p| p.id),
+            ),
         }
     }
 }
 
 #[derive(Clone)]
 pub(in crate::ui) enum Target {
-    History(std::sync::Arc<str>, bool),
+    History(history::Entry),
     Startup(startup::Entry),
+    StartupProcess(startup::ItemId, startup::impact::BootProcess),
     User(sessions::User),
     Process(Box<Process>),
-    Service(services::Service),
+    Service(services::Service, Option<crate::model::ProcessId>),
 }
 
 impl Target {
     pub(super) fn matches(&self, record: Record<'_>) -> bool {
         match (self, record) {
-            (Self::History(key, local), Record::History(row, _)) => {
-                *key == row.key && *local == row.local()
+            (Self::History(before), Record::History(row, _)) => {
+                before.key == row.key && before.local() == row.local()
             }
             (Self::Startup(before), Record::Startup(after, _)) => before.same_item(after),
+            (Self::StartupProcess(key, before), Record::StartupProcess(parent, after, _)) => {
+                *key == parent.id() && before.id == after.id
+            }
             (Self::User(before), Record::User(after)) => before.same_session(after),
             (Self::Process(before), Record::Process(after, _)) => before.id == after.id,
-            (Self::Service(before), Record::Service(after)) => {
+            (Self::Service(before, _), Record::Service(after)) => {
                 before.name.eq_ignore_ascii_case(&after.name)
             }
             _ => false,
@@ -736,6 +932,12 @@ impl Value<'_> {
 
 fn optional<'a, T>(value: Option<T>, wrap: impl FnOnce(T) -> Value<'a>) -> Value<'a> {
     value.map_or(Value::Missing, wrap)
+}
+
+fn yes_no(value: Option<bool>) -> Value<'static> {
+    optional(value, |v| {
+        Value::Text(crate::i18n::text(if v { "是" } else { "否" }))
+    })
 }
 
 fn nonempty(value: &str) -> Value<'_> {

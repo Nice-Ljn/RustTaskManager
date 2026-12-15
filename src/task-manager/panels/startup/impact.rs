@@ -60,6 +60,38 @@ struct Process {
     command: Option<Command>,
     cpu: Option<u64>,
     disk: Option<u64>,
+    display: Option<BootProcess>,
+}
+
+#[derive(Clone, Debug)]
+pub struct BootProcess {
+    pub id: crate::model::ProcessId,
+    pub command: Arc<str>,
+    pub image: Arc<BootImage>,
+    pub usage: Usage,
+}
+
+#[derive(Debug)]
+pub struct BootImage {
+    pub name: Arc<str>,
+    pub publisher: Option<Arc<str>>,
+    pub path: Option<PathBuf>,
+}
+
+impl BootProcess {
+    pub fn running(&self, processes: &[crate::model::Process]) -> Option<bool> {
+        let Some(p) = processes.iter().find(|p| p.id.pid == self.id.pid) else {
+            return Some(false);
+        };
+        if self.id.started == 0 || p.id.started == 0 {
+            return None;
+        }
+        // The WDI trace and GetProcessTimes can differ by up to ten seconds.
+        Some(
+            p.id.started >> 32 == self.id.started >> 32
+                && p.id.started.abs_diff(self.id.started) <= 100_000_000,
+        )
+    }
 }
 
 #[derive(Default)]
@@ -117,13 +149,49 @@ impl Diagnostics {
     }
 
     pub fn from_xml(xml: &str) -> io::Result<Self> {
-        xml::parse(xml)
+        let mut data = xml::parse(xml)?;
+        if data.usable {
+            // Resolve version resources once per image on the diagnostic reader thread.
+            let mut images = HashMap::new();
+            for record in &mut data.records {
+                let Some(command) = record.command.as_ref().map(Command::text) else {
+                    continue;
+                };
+                let Some((exe, _)) = command.strip_prefix('"').and_then(|s| s.split_once('"'))
+                else {
+                    continue;
+                };
+                let image = images.entry(exe.to_lowercase()).or_insert_with(|| {
+                    let path = super::command_path(&command);
+                    let fallback = Path::new(exe)
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .unwrap_or(exe);
+                    Arc::new(BootImage {
+                        name: super::display_name(path.as_deref(), fallback),
+                        publisher: path.as_deref().and_then(super::company),
+                        path,
+                    })
+                });
+                record.display = Some(BootProcess {
+                    id: crate::model::ProcessId {
+                        pid: record.pid,
+                        started: record.start,
+                    },
+                    command: command.into(),
+                    image: image.clone(),
+                    usage: record.measured_fields(),
+                });
+            }
+        }
+        Ok(data)
     }
 
     pub fn apply(&self, entries: &mut [Entry]) {
         for entry in entries.iter_mut() {
             entry.impact = None;
             entry.impact_error = None;
+            entry.children = Arc::default();
         }
         if !self.usable {
             return;
@@ -149,8 +217,12 @@ impl Diagnostics {
             } else {
                 Command::parse(&entry.command)
             };
-            if let Some(key) = key {
-                entry.impact = trees.claim(&key);
+            if let Some((total, children)) = key.and_then(|key| trees.claim(&key)) {
+                entry.impact = Some(total);
+                // Task Manager expands the matched root and descendants only when it has at least two rows.
+                if children.len() >= 2 {
+                    entry.children = children.into();
+                }
             }
         }
     }
@@ -168,6 +240,13 @@ impl Diagnostics {
 }
 
 impl Process {
+    fn measured_fields(&self) -> Usage {
+        Usage {
+            cpu_us: self.cpu.unwrap_or_default(),
+            disk_bytes: self.disk.unwrap_or_default(),
+        }
+    }
+
     fn usage(&self) -> Option<Usage> {
         Some(Usage {
             cpu_us: self.cpu?,
@@ -338,7 +417,7 @@ impl<'a> ProcessTrees<'a> {
         trees
     }
 
-    fn claim(&mut self, command: &Command) -> Option<Usage> {
+    fn claim(&mut self, command: &Command) -> Option<(Usage, Vec<BootProcess>)> {
         let root = *self
             .roots
             .get(command)?
@@ -346,20 +425,21 @@ impl<'a> ProcessTrees<'a> {
             .find(|&&i| !self.claimed[i])?;
         let mut pending = vec![root];
         let mut total = Usage::default();
+        let mut rows = Vec::new();
         while let Some(index) = pending.pop() {
             if std::mem::replace(&mut self.claimed[index], true) {
                 continue;
             }
             let p = &self.records[index];
-            total.add(Usage {
-                cpu_us: p.cpu.unwrap_or_default(),
-                disk_bytes: p.disk.unwrap_or_default(),
-            });
+            total.add(p.measured_fields());
+            if let Some(row) = &p.display {
+                rows.push(row.clone());
+            }
             if let Some(children) = self.children.get(&(p.pid, p.start)) {
-                pending.extend(children);
+                pending.extend(children.iter().rev());
             }
         }
-        Some(total)
+        Some((total, rows))
     }
 }
 

@@ -14,6 +14,7 @@ fn entry(source: Source, cmd: &str) -> Entry {
         package_runtime: None,
         impact: None,
         impact_error: Some(5),
+        children: Arc::default(),
     }
 }
 
@@ -167,6 +168,14 @@ fn first_unclaimed_matching_tree_is_charged_in_windows_registration_order() {
         })
     );
     assert_eq!(entries[2].impact.unwrap().cpu_us, 8);
+    let children = &entries[3].children;
+    assert_eq!(
+        children.iter().map(|row| row.id.pid).collect::<Vec<_>>(),
+        [1, 2, 4]
+    );
+    assert_eq!(children[1].usage.cpu_us, 100_000);
+    assert_eq!(&*children[1].image.name, "worker.exe");
+    assert!(entries[2].children.is_empty());
     assert!(
         entries[0].impact.is_none() && entries[1].impact.is_none() && entries[4].impact.is_none()
     );
@@ -296,6 +305,7 @@ fn displayed_diagnostics_reuse_the_sampler_list_not_the_registration_name() {
         package_runtime: None,
         impact: None,
         impact_error: Some(5),
+        children: Arc::default(),
     };
     let raw: Arc<[Entry]> = Arc::from([entry]);
     let mut first = raw.clone();

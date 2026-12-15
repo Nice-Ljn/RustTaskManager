@@ -436,6 +436,48 @@ fn split(bounds: RECT, gap: i32) -> (RECT, RECT) {
     )
 }
 
+pub(super) fn miniature(
+    dc: HDC,
+    area: RECT,
+    kind: DeviceKind,
+    history: &Timelines,
+    now: Instant,
+    span: std::time::Duration,
+    colors: DeviceColors,
+) {
+    let network = kind == DeviceKind::Network;
+    let scale = if network {
+        peak(history, now, span, 125.0)
+    } else {
+        100.0
+    };
+    let chart = Chart {
+        dc,
+        line_color: colors.line,
+        now,
+        scale,
+        stroke: 1,
+        span,
+    };
+    chart.grid(area, 1, 1, colors.line);
+    let inner = RECT {
+        left: area.left + 1,
+        right: area.right - 1,
+        top: area.top + 1,
+        bottom: area.bottom - 1,
+    };
+    if network {
+        chart.line(inner, &history.incoming, Some(colors.fill));
+        Chart {
+            line_color: colors.secondary,
+            ..chart
+        }
+        .line(inner, &history.outgoing, None);
+    } else {
+        chart.line(inner, &history.usage, Some(colors.fill));
+    }
+}
+
 fn peak(history: &Timelines, now: Instant, span: std::time::Duration, minimum: f64) -> f64 {
     let maximum = history
         .incoming

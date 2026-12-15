@@ -23,9 +23,7 @@ use crate::model::{
     CpuTimes, CpuTopology, Device, DeviceKind, Group, Memory, MemoryModules, Pressure, Process,
     ProcessDetails, ProcessId, TransferCounters, percent,
 };
-use crate::panels::{
-    Page, PanelData, history, preferences::Preferences, services, sessions, startup,
-};
+use crate::panels::{Page, PanelData, history, preferences::Preferences, services, sessions};
 use crate::process_disk::{self, ActivityHistory, ActivitySource, DiskQuery, ProcessShares};
 use crate::process_network::NetworkQuery;
 use crate::win::{QuerySystem, from_wide, owned, system_information_query, ticks};
@@ -85,6 +83,14 @@ pub struct Snapshot {
     pub network_via_process_counters: bool,
     pub process_error: bool,
     pub panel: PanelData,
+    pub local_history: Option<LocalHistory>,
+}
+
+#[derive(Default)]
+pub struct LocalHistory {
+    pub all: bool,
+    pub revision: u64,
+    pub data: Arc<history::Summary>,
 }
 
 #[derive(Default)]
@@ -101,8 +107,7 @@ struct Control {
     full_account_name: bool,
     local_history: bool,
     clear_history: bool,
-    invalidate_startup: bool,
-    invalidate_history: bool,
+    local_history_revision: u64,
     refresh: bool,
     stopped: bool,
 }
@@ -163,8 +168,6 @@ impl Sampler {
     pub fn refresh(&self) {
         let mut control = self.shared.control.lock().unwrap();
         control.refresh = true;
-        control.invalidate_startup |= control.page == Page::Startup;
-        control.invalidate_history |= control.page == Page::History;
         self.shared.wake.notify_one();
     }
 
@@ -194,8 +197,13 @@ impl Sampler {
     pub fn clear_history(&self) {
         let mut control = self.shared.control.lock().unwrap();
         control.clear_history = true;
+        control.local_history_revision = control.local_history_revision.wrapping_add(1);
         control.refresh = true;
         self.shared.wake.notify_one();
+    }
+
+    pub fn local_history_revision(&self) -> u64 {
+        self.shared.control.lock().unwrap().local_history_revision
     }
 
     pub fn set_history_source(&self, local: bool) {
@@ -255,22 +263,16 @@ fn work(shared: &Shared, window: HWND) {
         let rate = control.rate;
         let page = control.page;
         let all_history = control.all_history;
-        collector.local_history = control.local_history;
         collector.full_account_name = control.full_account_name;
-        if std::mem::take(&mut control.invalidate_history) {
-            collector.system_history.invalidate();
-        }
+        let local_history = control.local_history && !window.is_null();
+        let history_revision = control.local_history_revision;
         let clear_history = std::mem::take(&mut control.clear_history);
-        let invalidate_startup = std::mem::take(&mut control.invalidate_startup);
         control.refresh = false;
         drop(control);
 
         let history_handoff = collector.history.tick(Instant::now());
         if clear_history {
             collector.history.clear();
-        }
-        if invalidate_startup {
-            collector.startup = None;
         }
         collector.collect(
             &mut snapshot,
@@ -279,12 +281,27 @@ fn work(shared: &Shared, window: HWND) {
             all_history,
             clear_history || history_handoff,
         );
+        if local_history {
+            let local = snapshot
+                .local_history
+                .get_or_insert_with(LocalHistory::default);
+            local.all = all_history;
+            local.revision = history_revision;
+            collector
+                .history
+                .summarize(Arc::make_mut(&mut local.data), all_history);
+        } else {
+            snapshot.local_history = None;
+        }
         due = snapshot.time.unwrap_or_else(Instant::now) + snapshot.interval;
         // Limit work even if a counter provider took longer than the refresh interval.
         due = due.max(Instant::now() + Duration::from_millis(200));
         let mut exchange = shared.messages.lock().unwrap();
         let replaced = exchange.pending.replace(snapshot);
-        if replaced.is_none() && unsafe { PostMessageW(window, SNAPSHOT_READY, 0, 0) } == 0 {
+        if !window.is_null()
+            && replaced.is_none()
+            && unsafe { PostMessageW(window, SNAPSHOT_READY, 0, 0) } == 0
+        {
             return;
         }
         snapshot = replaced
@@ -307,17 +324,19 @@ struct Known {
     windows_component: Option<bool>,
     detail_owner: Option<Option<Arc<str>>>,
     detail_info: Option<ProcessDetails>,
-    power: crate::model::power::Trend,
 }
 
 struct Presentation {
     window: isize,
+    other_windows: Vec<isize>,
+    shared_app_windows: bool,
     read: Instant,
     identity: Option<Arc<str>>,
     name: Option<Arc<str>>,
     publisher: Option<Arc<str>>,
     command: Option<Arc<str>>,
     image: Option<Arc<str>>,
+    isolation: Option<crate::model::Isolation>,
 }
 
 struct Collector {
@@ -344,11 +363,8 @@ struct Collector {
     memory_modules: Option<MemoryModules>,
     memory_query: Option<QuerySystem>,
     history: history::History,
-    system_history: crate::panels::system_history::Cache,
     full_account_name: bool,
-    local_history: bool,
     own_session: Option<u32>,
-    startup: Option<(Instant, Arc<[startup::Entry]>)>,
     services: services::Catalog,
 }
 
@@ -358,6 +374,7 @@ struct ProcessSample {
     cpu_delta: Option<u64>,
     io_elapsed: Option<Duration>,
     disk_snapshot: bool,
+    enterprise_protected: bool,
     network: Option<NetworkQuery>,
     page: Page,
     all_history: bool,
@@ -391,11 +408,8 @@ impl Collector {
             memory_modules: hardware::memory_modules(),
             memory_query: system_information_query(),
             history: history::History::open(),
-            system_history: crate::panels::system_history::Cache::default(),
             full_account_name: false,
-            local_history: false,
             own_session: session_id(std::process::id()),
-            startup: None,
             services: services::Catalog::default(),
         }
     }
@@ -518,6 +532,7 @@ impl Collector {
             cpu_delta: total_cpu_delta,
             io_elapsed,
             disk_snapshot: process_snapshot,
+            enterprise_protected: page == Page::Details && enterprise::protection_enabled(),
             network: network_query,
             page,
             all_history,
@@ -539,6 +554,10 @@ impl Collector {
                 cpu: idle_percent,
                 details: ProcessDetails {
                     description: Some(crate::i18n::text("系统空闲进程").into()),
+                    cycle_percent: self
+                        .disk_query
+                        .as_ref()
+                        .and_then(|q| q.cycle_percent(ProcessId::default(), self.logical_count)),
                     cpu_utility: self.disk_query.as_ref().and_then(|q| {
                         q.utility(
                             ProcessId::default(),
@@ -556,49 +575,11 @@ impl Collector {
                 ..Default::default()
             });
         }
-        self.collect_panel(snapshot, page, now, all_history);
+        self.collect_panel(snapshot, page);
     }
 
-    fn collect_panel(
-        &mut self,
-        snapshot: &mut Snapshot,
-        page: Page,
-        now: Instant,
-        all_history: bool,
-    ) {
+    fn collect_panel(&mut self, snapshot: &mut Snapshot, page: Page) {
         let result = match page {
-            Page::History => {
-                if !matches!(snapshot.panel, PanelData::History(_)) {
-                    snapshot.panel = PanelData::History(history::Summary::default());
-                }
-                if let PanelData::History(summary) = &mut snapshot.panel {
-                    if self.local_history {
-                        self.history.summarize(summary, all_history);
-                    } else {
-                        self.system_history
-                            .summarize(summary, all_history, snapshot.cpu_base_mhz);
-                    }
-                }
-                return;
-            }
-            Page::Startup => {
-                snapshot.firmware_post_ms = startup::firmware_post_ms();
-                let (at, entries) = self
-                    .startup
-                    .get_or_insert_with(|| (now, startup::enumerate()));
-                if now.saturating_duration_since(*at) >= Duration::from_secs(10) {
-                    (*at, *entries) = (now, startup::enumerate());
-                }
-                snapshot.startup_running.clear();
-                snapshot.startup_running.extend(entries.iter().map(|e| {
-                    if snapshot.process_error {
-                        None
-                    } else {
-                        startup::running(e, &snapshot.processes, self.own_session)
-                    }
-                }));
-                Ok(PanelData::Startup(entries.clone()))
-            }
             Page::Users => {
                 if snapshot.process_error {
                     sessions::enumerate(&[], self.full_account_name).map(PanelData::Users)
@@ -662,14 +643,17 @@ impl Collector {
         let activity =
             self.disk_activity
                 .record(self.samples.disk_busy, &self.disk_weights, source);
-        let now = Instant::now();
+        let power_scale = crate::model::power::Scale {
+            processors: self.logical_count,
+            uptime_ticks: self.memory_query.and_then(boot_elapsed_ticks),
+        };
         for (row, &weight) in rows.iter_mut().zip(&self.disk_weights) {
             let known = self.known.get_mut(&row.id.pid).expect("enumerated process");
             row.disk_activity = activity
                 .as_ref()
                 .and_then(|sample| sample.percent(&mut known.disk_shares, row.id.pid, weight));
-            row.power = crate::model::power::score(row.cpu, row.disk_activity, row.gpu);
-            row.power_trend = known.power.record(now, row.power);
+            row.power_scale = power_scale;
+            (row.power, row.power_trend) = power_scale.calculate(row);
         }
         self.known
             .retain(|_, value| value.generation == self.generation);
@@ -735,6 +719,11 @@ impl Collector {
         } else {
             ProcessId { pid, started }
         };
+        let ticks = self
+            .disk_query
+            .as_ref()
+            .and_then(|q| q.cpu_ticks(id))
+            .or(ticks);
         let started = id.started;
         let known = self.known.entry(pid).or_insert_with(|| identify(entry, id));
         if known.id != id {
@@ -806,20 +795,26 @@ impl Collector {
         known.cpu = ticks;
         known.generation = self.generation;
         let window = self.windows.current.get(&pid).copied().unwrap_or_default();
+        let mut windows = self.windows.titles.remove(&pid).unwrap_or_default();
+        let mut other_windows: Vec<_> = windows
+            .iter()
+            .map(|(hwnd, _)| *hwnd)
+            .filter(|&hwnd| hwnd != window)
+            .collect();
+        other_windows.sort_unstable();
+        windows.retain(|(_, title)| !title.is_empty());
         let desktop_shell =
             pid != 0 && pid == sample.shell_pid && known.name.eq_ignore_ascii_case("explorer.exe");
         if known.presentation.as_ref().is_none_or(|p| {
-            p.window != window || (window != 0 && p.read.elapsed() >= Duration::from_secs(60))
+            p.window != window
+                || p.other_windows != other_windows
+                || (window != 0 && p.read.elapsed() >= Duration::from_secs(60))
         }) {
-            let mut owner = 0;
-            if window != 0 {
-                unsafe { GetWindowThreadProcessId(window as HWND, &mut owner) };
-            }
-            let identity = (owner == pid && window != 0)
-                .then(|| crate::win::identity::window_property(window as HWND, 5))
-                .flatten()
-                .map(|id| Arc::<str>::from(id.to_lowercase()))
-                .or_else(|| known.history_key.clone().filter(|s| !s.is_empty()));
+            let (identity, shared_app_windows) = crate::win::app_window::identity(
+                pid,
+                std::iter::once(window).chain(other_windows.iter().copied()),
+                known.history_key.as_ref(),
+            );
             let image = handle
                 .as_ref()
                 .and_then(|h| details::image_path(h.as_raw_handle()));
@@ -841,12 +836,17 @@ impl Collector {
                 });
             known.presentation = Some(Presentation {
                 window,
+                other_windows,
+                shared_app_windows,
                 read: Instant::now(),
                 identity,
                 name,
                 publisher,
                 command,
                 image,
+                isolation: handle
+                    .as_ref()
+                    .and_then(|h| isolation::read(h.as_raw_handle())),
             });
         }
         let presentation = known.presentation.as_ref().unwrap();
@@ -871,6 +871,11 @@ impl Collector {
             })
         };
         let gpu = self.samples.gpu_utilization.get(&pid);
+        let working_sets = if sample.page == Page::Details {
+            self.disk_query.as_ref().and_then(|q| q.working_sets(id))
+        } else {
+            None
+        };
         let mut details = if sample.page == Page::Details {
             handle
                 .as_ref()
@@ -881,6 +886,9 @@ impl Collector {
                         .get_or_insert_with(|| details::owner(handle))
                         .clone();
                     let mut metrics = details::read(handle, owner);
+                    if let Some((working, _)) = working_sets {
+                        metrics.extended.working_set = Some(working);
+                    }
                     let previous = known.detail_info.get_or_insert_with(|| {
                         let path = details::image_path(handle);
                         let description = path.as_deref().and_then(|path| {
@@ -933,16 +941,39 @@ impl Collector {
             details::Metrics::default()
         };
         if sample.page == Page::Details {
+            details.extended.enterprise = enterprise::context(pid, sample.enterprise_protected);
+            details.extended.job_id = self.disk_query.as_ref().and_then(|q| q.job_id(id));
+            details.extended.cycle_percent = self
+                .disk_query
+                .as_ref()
+                .and_then(|q| q.cycle_percent(id, self.logical_count));
             details.extended.dedicated_npu = self.samples.npu_memory[0].get(&pid).copied();
             details.extended.shared_npu = self.samples.npu_memory[1].get(&pid).copied();
             details.extended.cpu_utility = self.disk_query.as_ref().and_then(|q| {
                 q.utility(id, self.samples.cpu_utility, self.samples.interrupt_ticks)
             });
         }
+        if let Some((working, private)) = working_sets {
+            details.working_set = Some(working);
+            details.extended.private_working_set = Some(private);
+            details.extended.shared_working_set = working.checked_sub(private);
+        }
         let suspended = self
             .disk_query
             .as_ref()
             .and_then(|query| query.suspended(id));
+        let memory = if sample.page == Page::Details
+            && suspended == Some(true)
+            && handle
+                .as_ref()
+                .is_some_and(|h| details::immersive(h.as_raw_handle()))
+        {
+            Some(0)
+        } else {
+            working_sets
+                .map(|(_, private)| private)
+                .or_else(|| self.samples.private_working_sets.get(&pid).copied())
+        };
         (
             Process {
                 id,
@@ -959,6 +990,7 @@ impl Collector {
                 publisher: presentation.publisher.clone(),
                 command: presentation.command.clone(),
                 image: presentation.image.clone(),
+                isolation: presentation.isolation,
                 services: if group == Group::System
                     && known.name.eq_ignore_ascii_case("svchost.exe")
                 {
@@ -971,19 +1003,21 @@ impl Collector {
                     .npu_supported
                     .then(|| self.samples.npu_utilization.get(&pid).map_or(0.0, |v| v.0)),
                 npu_engine: self.samples.npu_utilization.get(&pid).map(|v| v.1.clone()),
+                power_scale: Default::default(),
                 power: None,
                 power_trend: None,
                 desktop_shell,
                 group,
                 window,
-                windows: self.windows.titles.remove(&pid).unwrap_or_default(),
+                windows,
+                shared_app_windows: presentation.shared_app_windows,
                 cpu,
                 efficient,
                 suspended,
                 hung: suspended != Some(true)
                     && window != 0
                     && unsafe { IsHungAppWindow(window as HWND) } != 0,
-                memory: self.samples.private_working_sets.get(&pid).copied(),
+                memory,
                 disk: rate(&self.bytes.disk).or(disk),
                 disk_activity: None,
                 network: traced_network
@@ -1037,7 +1071,6 @@ fn identify(entry: &PROCESSENTRY32W, id: ProcessId) -> Known {
         windows_component: None,
         detail_owner: None,
         detail_info: None,
-        power: Default::default(),
     }
 }
 
@@ -1106,21 +1139,22 @@ unsafe extern "system" fn app_window(window: HWND, context: LPARAM) -> i32 {
     {
         return 1;
     }
-    let mut pid = 0;
-    unsafe { GetWindowThreadProcessId(window, &mut pid) };
+    let pid = crate::win::app_window::owner(window);
+    if pid == 0 {
+        return 1;
+    }
     let windows = unsafe { &mut *(context as *mut AppWindows) };
     windows.record(pid, window as isize);
     let entries = windows.titles.entry(pid).or_default();
-    if entries.len() < 128 {
+    // Keep all HWNDs for app-ID resolution, including windows beyond the menu's title limit.
+    let title = if entries.len() < 128 {
         let mut title = [0; 512];
         let len = unsafe { GetWindowTextW(window, title.as_mut_ptr(), title.len() as i32) };
-        if len > 0 {
-            entries.push((
-                window as isize,
-                String::from_utf16_lossy(&title[..len as usize]),
-            ));
-        }
-    }
+        String::from_utf16_lossy(&title[..len.max(0) as usize])
+    } else {
+        String::new()
+    };
+    entries.push((window as isize, title));
     1
 }
 
@@ -1146,6 +1180,32 @@ fn cpu_name() -> Arc<str> {
     }
 }
 
+pub(crate) fn max_cpu_mhz() -> Option<u32> {
+    let count = unsafe { GetActiveProcessorCount(ALL_PROCESSOR_GROUPS) }.min(1024);
+    cpu_speed(&mut vec![
+        PROCESSOR_POWER_INFORMATION::default();
+        count as usize
+    ])
+    .1
+}
+
+fn boot_elapsed_ticks(query: QuerySystem) -> Option<u64> {
+    // SystemTimeOfDayInformation starts with BootTime and CurrentTime.
+    let mut times = [0i64; 6];
+    let mut returned = 0;
+    let status = unsafe {
+        query(
+            3,
+            times.as_mut_ptr().cast(),
+            size_of_val(&times) as u32,
+            &mut returned,
+        )
+    };
+    (status >= 0 && returned >= 16)
+        .then(|| times[1].checked_sub(times[0])?.try_into().ok())
+        .flatten()
+}
+
 fn cpu_speed(powers: &mut [PROCESSOR_POWER_INFORMATION]) -> (Option<u32>, Option<u32>) {
     if powers.is_empty() {
         return (None, None);
@@ -1169,4 +1229,7 @@ fn cpu_speed(powers: &mut [PROCESSOR_POWER_INFORMATION]) -> (Option<u32>, Option
 }
 mod components;
 mod details;
+mod enterprise;
+mod isolation;
+pub(crate) use details::{command_line, package_name};
 mod hardware;

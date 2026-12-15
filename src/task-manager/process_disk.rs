@@ -130,14 +130,46 @@ pub fn activity_bytes(
     })
 }
 
+struct ProcessCounters {
+    disk: TransferCounters,
+    job_id: Option<u32>,
+    working_set: u64,
+    private_working_set: Option<u64>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct CpuAccounting {
+    ticks: u64,
+    cycles: u64,
+}
+
+fn cycle_timestamp() -> Option<u64> {
+    use windows_sys::Wdk::System::Threading::{NtQueryInformationThread, ThreadCycleTime};
+    use windows_sys::Win32::System::Threading::GetCurrentThread;
+    // ThreadCycleTime returns the thread's cycles followed by the machine time stamp counter.
+    let mut counters = [0u64; 2];
+    let result = unsafe {
+        NtQueryInformationThread(
+            GetCurrentThread(),
+            ThreadCycleTime,
+            counters.as_mut_ptr().cast(),
+            size_of_val(&counters) as u32,
+            std::ptr::null_mut(),
+        )
+    };
+    (result >= 0 && counters[1] != 0).then_some(counters[1])
+}
+
 pub struct DiskQuery {
     query: QuerySystem,
     buffer: SnapshotReservation,
     buffer_bytes: usize,
-    cpu_times: HashMap<ProcessId, u64>,
-    previous_cpu_times: HashMap<ProcessId, u64>,
+    cpu_times: HashMap<ProcessId, CpuAccounting>,
+    previous_cpu_times: HashMap<ProcessId, CpuAccounting>,
+    cycle_start: Option<u64>,
+    cycle_span: Option<u64>,
     busy_time: u128,
-    counters: HashMap<ProcessId, TransferCounters>,
+    counters: HashMap<ProcessId, ProcessCounters>,
     suspended: HashMap<ProcessId, bool>,
     sampled_at: Option<Instant>,
 }
@@ -154,6 +186,8 @@ impl DiskQuery {
             counters: HashMap::new(),
             cpu_times: HashMap::new(),
             previous_cpu_times: HashMap::new(),
+            cycle_start: None,
+            cycle_span: None,
             busy_time: 0,
             suspended: HashMap::new(),
             sampled_at: None,
@@ -162,6 +196,8 @@ impl DiskQuery {
 
     pub fn capture(&mut self) -> bool {
         self.sampled_at = None;
+        let last_start = self.cycle_start.take();
+        self.cycle_span = None;
         std::mem::swap(&mut self.previous_cpu_times, &mut self.cpu_times);
         self.cpu_times.clear();
         self.busy_time = 0;
@@ -173,6 +209,7 @@ impl DiskQuery {
                 return false;
             };
             let mut returned = 0;
+            let start = cycle_timestamp();
             let status = unsafe {
                 (self.query)(
                     SYSTEM_PROCESS_INFORMATION,
@@ -186,6 +223,7 @@ impl DiskQuery {
                 if required > bytes {
                     return false;
                 }
+                let end = cycle_timestamp();
                 // The initialized pages are held by the guard until parsing ends.
                 let snapshot = unsafe { slice::from_raw_parts(pages.address(), required) };
                 let parsed = parse_snapshot(
@@ -198,13 +236,23 @@ impl DiskQuery {
                 if !parsed {
                     self.suspended.clear();
                     self.cpu_times.clear();
-                } else if !self.previous_cpu_times.is_empty() {
+                } else {
+                    self.cycle_start = start;
+                    self.cycle_span = last_start
+                        .zip(end)
+                        .and_then(|(a, b)| b.checked_sub(a))
+                        .filter(|n| *n != 0);
+                }
+                if parsed && !self.previous_cpu_times.is_empty() {
                     self.busy_time = self
                         .cpu_times
                         .iter()
                         .filter(|(id, _)| id.pid != 0)
-                        .filter_map(|(id, &ticks)| {
-                            cpu_time_delta(ticks, self.previous_cpu_times.get(id).copied())
+                        .filter_map(|(id, value)| {
+                            cpu_time_delta(
+                                value.ticks,
+                                self.previous_cpu_times.get(id).map(|p| p.ticks),
+                            )
                         })
                         .map(u128::from)
                         .sum();
@@ -231,7 +279,7 @@ impl DiskQuery {
     }
 
     pub fn sample(&self, id: ProcessId) -> Option<(TransferCounters, Instant)> {
-        self.counters.get(&id).copied().zip(self.sampled_at)
+        self.counters.get(&id).map(|p| p.disk).zip(self.sampled_at)
     }
 
     /// Windows weights the machine's processor utility by each process's share
@@ -243,8 +291,8 @@ impl DiskQuery {
         interrupt: Option<u64>,
     ) -> Option<f64> {
         let delta = cpu_time_delta(
-            *self.cpu_times.get(&id)?,
-            self.previous_cpu_times.get(&id).copied(),
+            self.cpu_times.get(&id)?.ticks,
+            self.previous_cpu_times.get(&id).map(|p| p.ticks),
         )?;
         let denominator = self.busy_time + u128::from(interrupt?);
         let total = total?;
@@ -253,6 +301,30 @@ impl DiskQuery {
         } else {
             total * delta as f64 / denominator as f64
         })
+    }
+
+    pub fn cycle_percent(&self, id: ProcessId, processors: u32) -> Option<f64> {
+        let span = self.cycle_span?;
+        let current = self.cpu_times.get(&id)?.cycles;
+        let previous = self.previous_cpu_times.get(&id)?.cycles;
+        (processors != 0).then(|| {
+            current.saturating_sub(previous) as f64 / span as f64 / f64::from(processors) * 100.0
+        })
+    }
+
+    pub fn working_sets(&self, id: ProcessId) -> Option<(u64, u64)> {
+        self.sampled_at?;
+        let counters = self.counters.get(&id)?;
+        Some((counters.working_set, counters.private_working_set?))
+    }
+
+    pub fn job_id(&self, id: ProcessId) -> Option<u32> {
+        self.sampled_at?;
+        self.counters.get(&id)?.job_id
+    }
+
+    pub fn cpu_ticks(&self, id: ProcessId) -> Option<u64> {
+        self.cpu_times.get(&id).map(|p| p.ticks)
     }
 
     pub fn suspended(&self, id: ProcessId) -> Option<bool> {
@@ -323,9 +395,9 @@ fn cpu_time_delta(ticks: u64, previous: Option<u64>) -> Option<u64> {
 
 fn parse_snapshot(
     mut bytes: &[u8],
-    counters: &mut HashMap<ProcessId, TransferCounters>,
+    counters: &mut HashMap<ProcessId, ProcessCounters>,
     suspended: &mut HashMap<ProcessId, bool>,
-    cpu_times: &mut HashMap<ProcessId, u64>,
+    cpu_times: &mut HashMap<ProcessId, CpuAccounting>,
 ) -> Option<()> {
     loop {
         let next = u32::from_le_bytes(read(bytes, 0)?) as usize;
@@ -348,7 +420,10 @@ fn parse_snapshot(
             let kernel = u64::from_le_bytes(read(entry, 0x30)?);
             cpu_times.insert(
                 if pid == 0 { ProcessId::default() } else { id },
-                user.checked_add(kernel)?,
+                CpuAccounting {
+                    ticks: user.checked_add(kernel)?,
+                    cycles: u64::from_le_bytes(read(entry, 0x18)?),
+                },
             );
             if let Some(state) = thread_suspension(entry) {
                 suspended.insert(id, state);
@@ -380,7 +455,7 @@ fn thread_suspension(entry: &[u8]) -> Option<bool> {
     Some(all_suspended)
 }
 
-fn disk_counters(entry: &[u8]) -> Option<(ProcessId, TransferCounters)> {
+fn disk_counters(entry: &[u8]) -> Option<(ProcessId, ProcessCounters)> {
     let tid_count = u32::from_le_bytes(read(entry, 4)?) as usize;
     let started = u64::from_le_bytes(read(entry, 0x20)?);
     let pid = u32::try_from(u64::from_le_bytes(read(entry, 0x50)?)).ok()?;
@@ -404,7 +479,17 @@ fn disk_counters(entry: &[u8]) -> Option<(ProcessId, TransferCounters)> {
         bytes_in: u64::from_le_bytes(read(entry, disk_offset)?),
         bytes_out: u64::from_le_bytes(read(entry, disk_offset + 8)?),
     };
-    Some((ProcessId { pid, started }, totals))
+    let extension = entry.get(disk_offset..name_offset)?;
+    let job_id = read(extension, 0x160).map(u32::from_le_bytes);
+    Some((
+        ProcessId { pid, started },
+        ProcessCounters {
+            disk: totals,
+            job_id,
+            working_set: u64::from_le_bytes(read(entry, 0x90)?),
+            private_working_set: u64::try_from(i64::from_le_bytes(read(entry, 8)?)).ok(),
+        },
+    ))
 }
 
 fn read<const SIZE: usize>(bytes: &[u8], offset: usize) -> Option<[u8; SIZE]> {

@@ -101,6 +101,18 @@ fn resetting_personal_preferences_removes_all_column_masks_and_history_cutoffs_o
     for name in [cutoff_key(false), cutoff_key(true)] {
         writer.write(name, REG_QWORD, &1u64.to_le_bytes()).unwrap();
     }
+    let view_keys = [
+        "Grid0V1",
+        "Sort5V1",
+        "ResourceUnitsV1",
+        "WindowPlacementV1",
+        "SummaryWindowPlacementV1",
+        "SidebarGraphsV1",
+        "SidebarSummaryV1",
+    ];
+    for name in view_keys {
+        writer.write(name, REG_BINARY, &[1]).unwrap();
+    }
     writer.write("Preferences", REG_BINARY, &[0; 5]).unwrap();
     writer
         .write("Unrelated", REG_DWORD, &17u32.to_le_bytes())
@@ -108,11 +120,12 @@ fn resetting_personal_preferences_removes_all_column_masks_and_history_cutoffs_o
     reset_in(&writer).unwrap();
     reset_in(&writer).unwrap();
     let reader = Key::open(HKEY_CURRENT_USER, &path, KEY_QUERY_VALUE | KEY_WOW64_64KEY).unwrap();
-    for name in pages.map(column_key).into_iter().chain([
-        cutoff_key(false),
-        cutoff_key(true),
-        "Preferences",
-    ]) {
+    for name in pages
+        .map(column_key)
+        .into_iter()
+        .chain([cutoff_key(false), cutoff_key(true), "Preferences"])
+        .chain(view_keys)
+    {
         assert_eq!(
             reader
                 .read(name, RRF_RT_ANY, &mut [0; 8])

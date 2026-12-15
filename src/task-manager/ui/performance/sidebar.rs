@@ -1,9 +1,9 @@
-use windows_sys::Win32::Foundation::{COLORREF, RECT};
-use windows_sys::Win32::Graphics::Gdi::*;
+use windows_sys::Win32::Foundation::RECT;
+use windows_sys::Win32::Graphics::Gdi::DT_LEFT;
 use windows_sys::Win32::UI::Controls::{DRAWITEMSTRUCT, ODS_SELECTED};
 
 use super::super::{App, scale, style};
-use super::{DeviceColors, colors};
+use super::{charts, colors};
 use crate::model::{Device, DeviceKind};
 use crate::sampler::Snapshot;
 
@@ -49,20 +49,33 @@ pub(in crate::ui) fn paint_device_row(app: &App, item: &DRAWITEMSTRUCT) {
     };
     let (title, subtitle) = labels(device);
     let top = rect.top + s(if subtitle.is_some() { 6 } else { 9 });
-    let shade = colors(device.kind, palette);
-    let marker_left = rect.left + s(13);
-    marker(
-        dc,
-        RECT {
-            left: marker_left,
-            top: top + s(4),
-            right: marker_left + s(13),
-            bottom: top + s(17),
-        },
-        shade,
-        (selected && palette.high_contrast).then_some(foreground),
-    );
-    let left = rect.left + s(39);
+    let graphs = !state.performance.hide_sidebar_graphs;
+    if graphs
+        && let Some(now) = state.snapshot.time
+        && let Some(history) = state.performance.histories.get(&super::key(device))
+    {
+        let mut shade = colors(device.kind, palette);
+        if palette.high_contrast && selected {
+            shade.line = foreground;
+            shade.secondary = foreground;
+            shade.fill = palette.selection;
+        }
+        charts::miniature(
+            dc,
+            RECT {
+                left: rect.left + s(8),
+                top: rect.top + s(12),
+                right: rect.left + s(58),
+                bottom: rect.bottom - s(12),
+            },
+            device.kind,
+            history,
+            now,
+            state.performance.graph_rate.interval() * 60,
+            shade,
+        );
+    }
+    let left = rect.left + s(if graphs { 67 } else { 10 });
     let right = rect.right - s(7);
     style::text(
         dc,
@@ -179,16 +192,4 @@ fn network_summary(sent: Option<f64>, received: Option<f64>, compact: bool) -> S
         (crate::i18n::text("发送:"), crate::i18n::text("接收:"))
     };
     format!("{send} {}  {receive} {} {unit}", rate(sent), rate(received))
-}
-
-fn marker(dc: HDC, rect: RECT, colors: DeviceColors, highlight: Option<COLORREF>) {
-    unsafe {
-        let brush = SelectObject(dc, GetStockObject(DC_BRUSH));
-        let pen = SelectObject(dc, GetStockObject(DC_PEN));
-        SetDCBrushColor(dc, highlight.unwrap_or(colors.fill));
-        SetDCPenColor(dc, highlight.unwrap_or(colors.line));
-        Ellipse(dc, rect.left, rect.top, rect.right, rect.bottom);
-        SelectObject(dc, pen);
-        SelectObject(dc, brush);
-    }
 }

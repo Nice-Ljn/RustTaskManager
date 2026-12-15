@@ -1,4 +1,5 @@
 use super::*;
+use crate::win::wide;
 
 #[test]
 fn startup_policy_uses_the_owning_application_and_extension() {

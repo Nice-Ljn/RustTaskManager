@@ -26,13 +26,48 @@ pub struct User {
     pub memory: Option<u64>,
     pub disk: Option<u64>,
     pub network: Option<u64>,
+    pub gpu: AcceleratorUsage,
+    pub npu: AcceleratorUsage,
     pub logon_time: Option<i64>,
     pub connected: bool,
+}
+
+#[derive(Clone, Default)]
+pub struct AcceleratorUsage {
+    pub percent: Option<f64>,
+    pub engine: Option<Arc<str>>,
+}
+
+impl AcceleratorUsage {
+    // Task Manager selects the busiest individual process and its matching engine per session.
+    fn include(&mut self, value: Option<f64>, engine: &Option<Arc<str>>) {
+        if let Some(value) = value {
+            let percent = self.percent.get_or_insert(0.0);
+            if value > *percent && engine.is_some() {
+                *percent = value.min(100.0);
+                self.engine.clone_from(engine);
+            }
+        }
+    }
 }
 
 impl User {
     pub fn same_session(&self, other: &Self) -> bool {
         self.id == other.id && self.logon_time == other.logon_time && self.account == other.account
+    }
+
+    pub(crate) fn collect_usage(&mut self, processes: &[Process]) {
+        for process in processes.iter().filter(|p| p.session == Some(self.id)) {
+            self.count += 1;
+            if let Some(value) = process.cpu {
+                self.cpu = Some((self.cpu.unwrap_or_default() + value).min(100.0));
+            }
+            add(&mut self.memory, process.memory);
+            add(&mut self.disk, process.disk);
+            add(&mut self.network, process.network);
+            self.gpu.include(process.gpu, &process.gpu_engine);
+            self.npu.include(process.npu, &process.npu_engine);
+        }
     }
 }
 
@@ -94,21 +129,12 @@ pub fn enumerate(processes: &[Process], full_account_name: bool) -> io::Result<V
                 memory: None,
                 disk: None,
                 network: None,
+                gpu: AcceleratorUsage::default(),
+                npu: AcceleratorUsage::default(),
                 logon_time: logon_time(id),
                 connected: row.State == WTSActive || row.State == WTSConnected,
             };
-            for process in processes
-                .iter()
-                .filter(|process| process.session == Some(id))
-            {
-                user.count += 1;
-                if let Some(value) = process.cpu {
-                    user.cpu = Some((user.cpu.unwrap_or_default() + value).min(100.0));
-                }
-                add(&mut user.memory, process.memory);
-                add(&mut user.disk, process.disk);
-                add(&mut user.network, process.network);
-            }
+            user.collect_usage(processes);
             Some(user)
         })
         .collect())

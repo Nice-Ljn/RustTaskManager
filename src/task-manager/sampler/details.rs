@@ -41,6 +41,22 @@ pub(super) struct Metrics {
     pub extended: ProcessDetails,
 }
 
+pub(super) fn immersive(process: HANDLE) -> bool {
+    // The two immersive PROCESS_UICONTEXT kinds have zero active private memory while suspended.
+    type ReadContext = unsafe extern "system" fn(HANDLE, *mut [u32; 2]) -> i32;
+    static READ: std::sync::OnceLock<Option<ReadContext>> = std::sync::OnceLock::new();
+    let read = READ.get_or_init(|| unsafe {
+        let module = GetModuleHandleW(windows_sys::core::w!("user32.dll"));
+        let address = GetProcAddress(module, c"GetProcessUIContextInformation".as_ptr().cast())?;
+        Some(std::mem::transmute::<
+            unsafe extern "system" fn() -> isize,
+            ReadContext,
+        >(address))
+    });
+    let mut context = [0; 2];
+    read.is_some_and(|f| unsafe { f(process, &mut context) } != 0 && matches!(context[0], 1 | 2))
+}
+
 pub(super) fn read(process: HANDLE, owner: Option<Arc<str>>) -> Metrics {
     let mut handles = 0;
     let handles = (unsafe { GetProcessHandleCount(process, &mut handles) } != 0).then_some(handles);
@@ -118,6 +134,7 @@ pub(super) fn read(process: HANDLE, owner: Option<Arc<str>>) -> Metrics {
             shared_commit: extended_memory_ok.then_some(memory.SharedCommitUsage),
             dep: dep(process),
             in_job,
+            xfg: extended_control_flow_guard(process),
             peak_working_set: memory_ok.then_some(memory.PeakWorkingSetSize as u64),
             paged_pool: memory_ok.then_some(memory.QuotaPagedPoolUsage as u64),
             nonpaged_pool: memory_ok.then_some(memory.QuotaNonPagedPoolUsage as u64),
@@ -207,6 +224,30 @@ pub(super) fn working_set_delta(current: Option<u64>, previous: Option<u64>) -> 
     i64::try_from(delta).ok()
 }
 
+fn xfg_label(flags: u32) -> &'static str {
+    crate::i18n::text(match flags & 0x18 {
+        0x18 => "已启用(审核模式)",
+        0x08 => "已启用",
+        _ => "已禁用",
+    })
+}
+
+fn extended_control_flow_guard(process: HANDLE) -> Option<&'static str> {
+    use windows_sys::Win32::System::Threading::{
+        GetProcessMitigationPolicy, ProcessControlFlowGuardPolicy,
+    };
+    let mut flags = 0u32;
+    (unsafe {
+        GetProcessMitigationPolicy(
+            process,
+            ProcessControlFlowGuardPolicy,
+            (&mut flags as *mut u32).cast(),
+            size_of_val(&flags),
+        )
+    } != 0)
+        .then(|| xfg_label(flags))
+}
+
 fn dep(process: HANDLE) -> Option<bool> {
     use windows_sys::Win32::System::{
         SystemServices::PROCESS_MITIGATION_DEP_POLICY,
@@ -224,7 +265,7 @@ fn dep(process: HANDLE) -> Option<bool> {
         .then_some(unsafe { policy.Anonymous.Flags } & 1 != 0)
 }
 
-fn package_name(process: HANDLE) -> Option<Arc<str>> {
+pub(crate) fn package_name(process: HANDLE) -> Option<Arc<str>> {
     use windows_sys::Win32::Storage::Packaging::Appx::{
         GetPackageFullName, PACKAGE_FULL_NAME_MAX_LENGTH,
     };
@@ -234,7 +275,17 @@ fn package_name(process: HANDLE) -> Option<Arc<str>> {
         .then(|| Arc::from(from_wide(&name)))
 }
 
-fn shadow_stack(process: HANDLE) -> Option<bool> {
+fn shadow_stack_label(flags: u32) -> &'static str {
+    crate::i18n::text(match (flags & 0x10 != 0, flags & 1 != 0, flags & 2 != 0) {
+        (true, _, true) => "所有模块(审核模式)",
+        (true, _, false) => "所有模块",
+        (_, true, true) => "仅限兼容模块(审核模式)",
+        (_, true, false) => "仅限兼容模块",
+        _ => "已禁用",
+    })
+}
+
+fn shadow_stack(process: HANDLE) -> Option<&'static str> {
     use windows_sys::Win32::System::{
         SystemServices::PROCESS_MITIGATION_USER_SHADOW_STACK_POLICY,
         Threading::{GetProcessMitigationPolicy, ProcessUserShadowStackPolicy},
@@ -248,7 +299,7 @@ fn shadow_stack(process: HANDLE) -> Option<bool> {
             size_of_val(&policy),
         )
     } != 0)
-        .then_some(unsafe { policy.Anonymous.Flags } & 1 != 0)
+        .then(|| shadow_stack_label(unsafe { policy.Anonymous.Flags }))
 }
 
 fn protection(process: HANDLE) -> Option<&'static str> {
@@ -306,11 +357,15 @@ fn token_flag(process: HANDLE, class: i32) -> Option<bool> {
         return None;
     }
     let token = owned(token).ok()?;
+    token_value(token.as_raw_handle(), class)
+}
+
+pub(super) fn token_value(token: HANDLE, class: i32) -> Option<bool> {
     let mut value = 0u32;
     let mut length = 0;
     (unsafe {
         GetTokenInformation(
-            token.as_raw_handle(),
+            token,
             class,
             (&mut value as *mut u32).cast(),
             4,
@@ -328,7 +383,7 @@ pub(super) fn image_path(process: HANDLE) -> Option<Arc<str>> {
         .then(|| Arc::from(String::from_utf16_lossy(&buffer[..length as usize])))
 }
 
-pub(super) fn command_line(process: HANDLE) -> Option<Arc<str>> {
+pub(crate) fn command_line(process: HANDLE) -> Option<Arc<str>> {
     type Query =
         unsafe extern "system" fn(HANDLE, i32, *mut std::ffi::c_void, u32, *mut u32) -> i32;
     static QUERY: std::sync::OnceLock<Option<Query>> = std::sync::OnceLock::new();

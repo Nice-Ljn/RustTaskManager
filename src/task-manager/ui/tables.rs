@@ -1,4 +1,6 @@
 mod data;
+mod detail_columns;
+mod detail_values;
 mod menu;
 
 use std::collections::HashSet;
@@ -16,8 +18,8 @@ use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWi
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use super::{App, END, app, processes, scale, send, style};
-use crate::model::Process;
-use crate::panels::{Page, PanelData, history::Mode};
+use crate::model::{Process, ProcessId};
+use crate::panels::{Page, PanelData, history::Mode, startup};
 use crate::sampler::Snapshot;
 use crate::win::wide;
 use data::{EXTRA_DETAILS, Field, Record, Row, Target, columns};
@@ -28,7 +30,7 @@ pub(super) use menu::{GOTO_DETAILS, append_options, command, context, primary, p
 const COLUMN_START: u16 = 200;
 // The low bits retain the existing Details extra-column preference format.
 const DETAIL_BASE: usize = 56;
-const _: () = assert!(EXTRA_DETAILS.len() <= DETAIL_BASE);
+const _: () = assert!(EXTRA_DETAILS.len() + 6 <= u64::BITS as usize);
 
 fn column_options(page: Page) -> impl Iterator<Item = (usize, Field, bool)> {
     columns(page)
@@ -44,7 +46,15 @@ fn column_options(page: Page) -> impl Iterator<Item = (usize, Field, bool)> {
                 (Page::Startup, Field::StartupDisk) => 4,
                 _ => i,
             };
-            (bit, field, page != Page::Startup || i < 3)
+            let visible = match page {
+                Page::Startup => i < 3,
+                Page::Users => !matches!(
+                    field,
+                    Field::Gpu | Field::GpuEngine | Field::Npu | Field::NpuEngine
+                ),
+                _ => true,
+            };
+            (bit, field, visible)
         })
         .chain(
             EXTRA_DETAILS
@@ -52,7 +62,7 @@ fn column_options(page: Page) -> impl Iterator<Item = (usize, Field, bool)> {
                 .copied()
                 .enumerate()
                 .filter(move |_| page == Page::Details)
-                .map(|(i, field)| (i, field, false)),
+                .map(|(i, field)| (if i < DETAIL_BASE { i } else { i + 6 }, field, false)),
         )
 }
 
@@ -73,20 +83,37 @@ impl Default for Sort {
 
 pub(super) struct View {
     rows: Vec<Row>,
+    pub(super) revealed_process: Option<ProcessId>,
     sort: [Sort; Page::ALL.len()],
     columns: Vec<Field>,
     masks: [u64; Page::ALL.len()],
     expanded: HashSet<u32>,
+    expanded_startup: Vec<startup::ItemId>,
+    collapsed_startup_matches: Vec<startup::ItemId>,
+    startup_query: String,
 }
 
 impl Default for View {
     fn default() -> Self {
         Self {
             rows: Vec::new(),
+            revealed_process: None,
             sort: [Sort::default(); Page::ALL.len()],
             columns: Vec::new(),
-            masks: [0; Page::ALL.len()],
+            masks: {
+                // Description used to be optional. The stored V1 bits retain their meaning.
+                let mut masks = [0; Page::ALL.len()];
+                let bit = EXTRA_DETAILS
+                    .iter()
+                    .position(|f| *f == Field::Description)
+                    .unwrap();
+                masks[Page::Details as usize] = 1 << bit;
+                masks
+            },
             expanded: HashSet::new(),
+            expanded_startup: Vec::new(),
+            collapsed_startup_matches: Vec::new(),
+            startup_query: String::new(),
         }
     }
 }
@@ -95,7 +122,22 @@ impl View {
     pub(super) fn load_columns(&mut self) {
         for page in Page::ALL {
             if !columns(page).is_empty() {
-                self.masks[page as usize] = crate::panels::preferences::load_columns(page);
+                if let Some(mask) = crate::panels::preferences::load_columns(page) {
+                    self.masks[page as usize] = mask;
+                }
+                let saved = crate::panels::preferences::read_view(&format!("Sort{}V1", page as u8));
+                if let [id, desc] = saved.as_slice()
+                    && let Some(field) = columns(page)
+                        .iter()
+                        .copied()
+                        .chain(column_options(page).map(|(_, f, _)| f))
+                        .find(|f| *f as u8 == *id)
+                {
+                    self.sort[page as usize] = Sort {
+                        field,
+                        descending: *desc == 1,
+                    };
+                }
             }
         }
     }
@@ -109,6 +151,9 @@ impl View {
                 (default ^ (mask & (1 << i) != 0)).then_some(field)
             }),
         );
+        if page == Page::Details {
+            self.columns.sort_by_key(|f| f.details_order());
+        }
         if !self.columns.contains(&self.sort[page as usize].field) {
             self.sort[page as usize] = Sort::default();
         }
@@ -125,18 +170,30 @@ pub(super) fn initialize(list: HWND) {
     }
 }
 
-pub(super) fn set_page(app: &App, page: Page) {
+pub(super) fn set_page(app: &App, page: Page, detail: Option<ProcessId>) {
     let list = app.controls.get().unwrap().table;
-    processes::set_row_height(list, app.dpi(), page == Page::Users);
+    processes::set_row_height(list, app.dpi(), matches!(page, Page::Users | Page::Startup));
     {
         let mut state = app.state.borrow_mut();
         state.tables.rows.clear();
+        state.tables.revealed_process = detail;
         state.tables.configure(page);
     }
     clear_selection(list);
     send(list, LVM_SETITEMCOUNT, 0, 0);
     setup_columns(app);
     refresh(app, None, false);
+    if let Some(id) = detail {
+        let index = {
+            let state = app.state.borrow();
+            state.tables.rows.iter().position(|row| {
+                matches!(row.record(page, &state.snapshot), Some(Record::Process(p, _)) if p.id == id)
+            })
+        };
+        if let Some(index) = index {
+            processes::select(list, index, true);
+        }
+    }
 }
 
 fn setup_columns(app: &App) {
@@ -147,9 +204,10 @@ fn setup_columns(app: &App) {
             break;
         }
     }
+    let page = app.state.borrow().page;
     let fields = app.state.borrow().tables.columns.clone();
     for (index, field) in fields.into_iter().enumerate() {
-        let mut title = wide(field.title());
+        let mut title = wide(field.title(page));
         let item = LVCOLUMNW {
             mask: LVCF_FMT | LVCF_TEXT | LVCF_WIDTH | LVCF_SUBITEM,
             fmt: if field.numeric() {
@@ -157,13 +215,21 @@ fn setup_columns(app: &App) {
             } else {
                 LVCFMT_LEFT
             },
-            cx: scale(field.width(), app.dpi()),
+            cx: scale(field.width(page), app.dpi()),
             pszText: title.as_mut_ptr(),
             iSubItem: index as i32,
             ..Default::default()
         };
         send(list, LVM_INSERTCOLUMNW, index, &item as *const _ as LPARAM);
     }
+    let state = app.state.borrow();
+    app.grids.borrow_mut()[1].apply(
+        list,
+        state.page,
+        state.tables.columns.iter().map(|f| *f as u8),
+        app.dpi(),
+    );
+    drop(state);
     sort_arrow(app);
 }
 
@@ -227,7 +293,7 @@ pub(super) fn selection(app: &App) -> Option<Target> {
             .rows
             .get(row)?
             .record(state.page, &state.snapshot)?
-            .target(),
+            .target(&state.snapshot),
     )
 }
 
@@ -270,10 +336,6 @@ pub(super) fn refresh(app: &App, selected: Option<&Target>, reveal: bool) {
     }
     unsafe { InvalidateRect(list, null(), 0) };
     app.button_state();
-}
-
-pub(super) fn reveal_process(app: &App, process: Process) {
-    refresh(app, Some(&Target::Process(Box::new(process))), true);
 }
 
 fn clear_selection(list: HWND) {
@@ -321,14 +383,61 @@ fn rebuild(
             continue;
         }
         if matches(record)
+            || matches!(record, Record::Process(p, _) if page == Page::Details && Some(p.id) == view.revealed_process)
             || matches!(record, Record::User(user) if snapshot.processes.iter().any(
                 |process| process.session == Some(user.id) && matches(Record::Process(process, true))
+            ))
+            || matches!(record, Record::Startup(entry, _) if entry.children.iter().any(
+                |child| matches(Record::StartupProcess(entry, child, snapshot))
             ))
         {
             view.rows.push(row);
         }
     }
     view.rows.sort_unstable_by(compare);
+    if let PanelData::Startup(entries) = &snapshot.panel
+        && page == Page::Startup
+    {
+        view.expanded_startup
+            .retain(|id| entries.iter().any(|entry| entry.id() == *id));
+        if view.startup_query != query {
+            view.startup_query.clear();
+            view.startup_query.push_str(query);
+            view.collapsed_startup_matches.clear();
+        }
+        if query.is_empty() && view.expanded_startup.is_empty() {
+            return;
+        }
+        let roots = view.rows.clone();
+        view.rows.clear();
+        for row in roots {
+            view.rows.push(row);
+            let Row::Item(parent) = row else { continue };
+            let entry = &entries[parent];
+            if entry.children.is_empty() {
+                continue;
+            }
+            let parent_matches = matches(row.record(page, snapshot).unwrap());
+            let id = entry.id();
+            if !view.expanded_startup.contains(&id)
+                && (parent_matches || view.collapsed_startup_matches.contains(&id))
+            {
+                continue;
+            }
+            let start = view.rows.len();
+            view.rows.extend(
+                entry
+                    .children
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, child)| {
+                        (parent_matches || matches(Record::StartupProcess(entry, child, snapshot)))
+                            .then_some(Row::StartupProcess(parent, index))
+                    }),
+            );
+            view.rows[start..].sort_unstable_by(compare);
+        }
+    }
     if let PanelData::Users(users) = &snapshot.panel
         && page == Page::Users
     {
@@ -383,6 +492,10 @@ pub(super) fn notify(app: &App, code: u32, data: LPARAM) -> LRESULT {
                     field.numeric() && field != Field::Pid
                 };
                 sort.field = field;
+                let _ = crate::panels::preferences::write_view(
+                    &format!("Sort{page}V1"),
+                    &[field as u8, sort.descending as u8],
+                );
                 drop(state);
                 sort_arrow(app);
                 refresh(app, selected.as_ref(), true);
@@ -394,9 +507,9 @@ pub(super) fn notify(app: &App, code: u32, data: LPARAM) -> LRESULT {
             let page = app.state.borrow().page;
             match (page, key) {
                 (Page::History, VK_RETURN) => menu::switch_history(app),
-                (Page::Users, VK_RETURN) => expand(app, None),
-                (Page::Users, VK_LEFT) => expand(app, Some(false)),
-                (Page::Users, VK_RIGHT) => expand(app, Some(true)),
+                (Page::Users | Page::Startup, VK_RETURN) => expand(app, None),
+                (Page::Users | Page::Startup, VK_LEFT) => expand(app, Some(false)),
+                (Page::Users | Page::Startup, VK_RIGHT) => expand(app, Some(true)),
                 (Page::Details, VK_DELETE) => app.command(END, 0),
                 _ => {}
             }
@@ -407,8 +520,8 @@ pub(super) fn notify(app: &App, code: u32, data: LPARAM) -> LRESULT {
                 menu::switch_history(app);
             }
             if item.iItem >= 0
-                && (item.iSubItem != 0 || item.ptAction.x >= scale(52, app.dpi()))
-                && app.state.borrow().page == Page::Users
+                && matches!(app.state.borrow().page, Page::Users | Page::Startup)
+                && !on_expander(app, item)
             {
                 expand(app, None);
             }
@@ -416,9 +529,8 @@ pub(super) fn notify(app: &App, code: u32, data: LPARAM) -> LRESULT {
         NM_CLICK => {
             let item = unsafe { &*(data as *const NMITEMACTIVATE) };
             if item.iItem >= 0
-                && item.iSubItem == 0
-                && item.ptAction.x < scale(52, app.dpi())
-                && app.state.borrow().page == Page::Users
+                && matches!(app.state.borrow().page, Page::Users | Page::Startup)
+                && on_expander(app, item)
             {
                 expand(app, None);
             }
@@ -461,6 +573,16 @@ pub(super) fn notify(app: &App, code: u32, data: LPARAM) -> LRESULT {
                         match record {
                             Record::Process(process, child) => {
                                 icons.draw(app, process, item, child);
+                                if process.isolation
+                                    == Some(crate::model::Isolation::AgenticAppContainer)
+                                    && let Some(column) = state
+                                        .tables
+                                        .columns
+                                        .iter()
+                                        .position(|f| *f == Field::Isolation)
+                                {
+                                    super::icons::status::isolation(app, item, column);
+                                }
                                 if let Some(column) = state
                                     .tables
                                     .columns
@@ -491,6 +613,26 @@ pub(super) fn notify(app: &App, code: u32, data: LPARAM) -> LRESULT {
                                     source.unwrap_or(Source::DefaultApplication),
                                     item,
                                 );
+                                if !row.children.is_empty() {
+                                    super::icons::expander(
+                                        app,
+                                        item,
+                                        startup_children_visible(
+                                            &state.tables,
+                                            item.nmcd.dwItemSpec,
+                                        ),
+                                    );
+                                }
+                            }
+                            Record::StartupProcess(_, child, _) => {
+                                let source = child
+                                    .image
+                                    .path
+                                    .as_ref()
+                                    .map_or(Source::DefaultApplication, |p| {
+                                        Source::File(p.to_string_lossy().as_ref().into())
+                                    });
+                                icons.draw_resource(app, source, item);
                             }
                             Record::User(row) => {
                                 icons.draw_resource(
@@ -543,8 +685,17 @@ fn display(app: &App, item: &mut LVITEMW) {
         (Record::User(user), Field::Name) => {
             let _ = write!(buffer, "{} ({})", user.name, user.count);
         }
+        (Record::Startup(entry, _), Field::Name) if !entry.children.is_empty() => {
+            let _ = write!(buffer, "{} ({})", entry.name, entry.children.len());
+        }
+        (Record::StartupProcess(_, child, _), Field::Name) => {
+            let _ = write!(buffer, "     {}", child.image.name);
+        }
         (Record::Process(process, true), Field::Name) => {
             let _ = write!(buffer, "     {}", process.name);
+        }
+        _ if state.page == Page::Details => {
+            let _ = detail_values::write(&mut buffer, field, record.value(field));
         }
         _ => {
             let _ = write!(buffer, "{}", record.value(field));
@@ -552,18 +703,67 @@ fn display(app: &App, item: &mut LVITEMW) {
     }
 }
 
+fn on_expander(app: &App, item: &NMITEMACTIVATE) -> bool {
+    if item.iSubItem != 0 {
+        return false;
+    }
+    let mut rect = RECT {
+        left: LVIR_ICON as i32,
+        ..Default::default()
+    };
+    send(
+        item.hdr.hwndFrom,
+        LVM_GETITEMRECT,
+        item.iItem as usize,
+        &mut rect as *mut _ as LPARAM,
+    ) != 0
+        && (rect.left..rect.left + scale(22, app.dpi())).contains(&item.ptAction.x)
+}
+
+fn startup_children_visible(view: &View, row: usize) -> bool {
+    matches!(view.rows.get(row + 1), Some(Row::StartupProcess(..)))
+}
+
 fn expand(app: &App, expanded: Option<bool>) {
-    let Some(selected @ Target::User(_)) = selection(app) else {
+    let Some(selected) = selection(app) else {
         return;
     };
-    let Target::User(user) = &selected else {
-        unreachable!()
+    let list = app.controls.get().unwrap().table;
+    let Some(index) = processes::selected_index(list) else {
+        return;
     };
     let mut state = app.state.borrow_mut();
-    if expanded.unwrap_or(!state.tables.expanded.contains(&user.id)) {
-        state.tables.expanded.insert(user.id);
-    } else {
-        state.tables.expanded.remove(&user.id);
+    let view = &mut state.tables;
+    match &selected {
+        Target::User(user) => {
+            if expanded.unwrap_or(!view.expanded.contains(&user.id)) {
+                view.expanded.insert(user.id);
+            } else {
+                view.expanded.remove(&user.id);
+            }
+        }
+        Target::Startup(entry) if !entry.children.is_empty() => {
+            let id = entry.id();
+            let open = expanded.unwrap_or(!startup_children_visible(view, index));
+            view.expanded_startup.retain(|key| *key != id);
+            view.collapsed_startup_matches.retain(|key| *key != id);
+            if open {
+                view.expanded_startup.push(id);
+            } else if !view.startup_query.is_empty() {
+                view.collapsed_startup_matches.push(id);
+            }
+        }
+        Target::StartupProcess(..) if expanded == Some(false) => {
+            let parent = view.rows[..index]
+                .iter()
+                .rposition(|r| matches!(r, Row::Item(_)));
+            drop(state);
+            if let Some(parent) = parent {
+                processes::select(list, parent, true);
+            }
+            return;
+        }
+        _ => return,
     }
     drop(state);
     refresh(app, Some(&selected), true);
@@ -578,12 +778,29 @@ pub(super) fn toggle_column(app: &App, command: u16) -> bool {
     if !column_options(page).any(|(i, _, _)| i == index) {
         return false;
     }
+    apply_column_changes(app, page, 1u64 << index);
+    true
+}
+
+fn apply_column_changes(app: &App, page: Page, changed: u64) {
+    if changed == 0 {
+        return;
+    }
     let selected = selection(app);
+    app.grids.borrow_mut()[1].save(app.dpi());
     let mut state = app.state.borrow_mut();
     let view = &mut state.tables;
-    view.masks[page as usize] ^= 1 << index;
+    view.masks[page as usize] ^= changed;
     let mask = view.masks[page as usize];
+    let previous_sort = view.sort[page as usize].field;
     view.configure(page);
+    let sort = view.sort[page as usize];
+    if sort.field != previous_sort {
+        let _ = crate::panels::preferences::write_view(
+            &format!("Sort{}V1", page as u8),
+            &[sort.field as u8, sort.descending as u8],
+        );
+    }
     drop(state);
     if let Err(error) = crate::panels::preferences::save_columns(page, mask) {
         crate::win::message(
@@ -598,16 +815,25 @@ pub(super) fn toggle_column(app: &App, command: u16) -> bool {
     }
     setup_columns(app);
     refresh(app, selected.as_ref(), false);
-    true
 }
 
 pub(super) fn choose_columns(app: &App, x: i32, y: i32) {
     let state = app.state.borrow();
+    if state.page == Page::Details {
+        let mask = state.tables.masks[Page::Details as usize];
+        drop(state);
+        match detail_columns::choose(app, mask) {
+            Ok(Some(updated)) => apply_column_changes(app, Page::Details, mask ^ updated),
+            Ok(None) => {}
+            Err(error) => crate::win::message(app.window.get(), &error.to_string(), true),
+        }
+        return;
+    }
     let entries: Vec<_> = column_options(state.page)
         .map(|(index, field, _)| {
             (
                 COLUMN_START + index as u16,
-                field.title(),
+                field.title(state.page),
                 super::checked(state.tables.columns.contains(&field)),
             )
         })
@@ -639,6 +865,14 @@ pub(super) fn status(app: &App) -> String {
     }
     match (state.page, panel) {
         (Page::History, PanelData::History(history)) => {
+            if history.loading_usage {
+                return crate::local_format!(
+                    "{} 个已安装应用 · 正在读取 Windows 使用量…",
+                    "{} 個已安裝應用程式 · 正在讀取 Windows 使用量…",
+                    "{} installed apps · Reading Windows usage…",
+                    state.tables.rows.len()
+                );
+            }
             let scope = if state.preferences.all_history {
                 if history.mode == Mode::System {
                     crate::i18n::text("所有用户")
@@ -884,7 +1118,7 @@ fn draw_header(app: &App, item: &NMCUSTOMDRAW) -> LRESULT {
             }
             style::text(
                 dc,
-                field.title(),
+                field.title(state.page),
                 bounds,
                 app.small_font.get(),
                 foreground,

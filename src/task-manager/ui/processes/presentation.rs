@@ -12,9 +12,12 @@ pub(in crate::ui) const HEADER_HEIGHT: i32 = 44;
 
 pub(super) fn column_format(column: Column) -> i32 {
     match column {
-        Column::Name | Column::Command | Column::Publisher | Column::ImageName | Column::Kind => {
-            LVCFMT_LEFT
-        }
+        Column::Name
+        | Column::Command
+        | Column::Publisher
+        | Column::ImageName
+        | Column::Kind
+        | Column::Isolation => LVCFMT_LEFT,
         Column::Status | Column::Engine => LVCFMT_CENTER,
         _ => LVCFMT_RIGHT,
     }
@@ -320,6 +323,15 @@ pub(super) fn draw_rows(app: &App, info: &NMLVCUSTOMDRAW) -> LRESULT {
                         .position(|c| *c == Column::Status)
                     {
                         super::super::icons::status::draw(app, process, info, index);
+                    }
+                    if process.isolation == Some(crate::model::Isolation::AgenticAppContainer)
+                        && let Some(index) = state
+                            .processes
+                            .columns
+                            .iter()
+                            .position(|c| *c == Column::Isolation)
+                    {
+                        super::super::icons::status::isolation(app, info, index);
                     }
                     if matches!(row, Some(Row::Application(_))) || !process.services.is_empty() {
                         let mut label = RECT {

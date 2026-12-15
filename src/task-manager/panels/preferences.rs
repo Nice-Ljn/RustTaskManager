@@ -56,13 +56,44 @@ fn reset_in(key: &Key) -> io::Result<()> {
     ] {
         key.remove_value(column_key(page))?;
     }
-    for name in [cutoff_key(false), cutoff_key(true), "Preferences"] {
+    for page in Page::ALL {
+        key.remove_value(&format!("Grid{}V1", page as u8))?;
+        key.remove_value(&format!("Sort{}V1", page as u8))?;
+    }
+    for name in [
+        cutoff_key(false),
+        cutoff_key(true),
+        "Preferences",
+        "WindowPlacementV1",
+        "SummaryWindowPlacementV1",
+        "ResourceUnitsV1",
+        "SidebarGraphsV1",
+        "SidebarSummaryV1",
+    ] {
         key.remove_value(name)?;
     }
     Ok(())
 }
 
-pub fn load_columns(page: Page) -> u64 {
+pub(crate) fn read_view(name: &str) -> Vec<u8> {
+    let mut data = vec![0; 1024];
+    let Ok(length) = Key::open(
+        HKEY_CURRENT_USER,
+        settings_path(),
+        KEY_QUERY_VALUE | KEY_WOW64_64KEY,
+    )
+    .and_then(|key| key.read(name, RRF_RT_REG_BINARY, &mut data)) else {
+        return Vec::new();
+    };
+    data.truncate(length);
+    data
+}
+
+pub(crate) fn write_view(name: &str, data: &[u8]) -> io::Result<()> {
+    Key::create(HKEY_CURRENT_USER, settings_path())?.write(name, REG_BINARY, data)
+}
+
+pub fn load_columns(page: Page) -> Option<u64> {
     let mut bytes = [0; 8];
     Key::open(
         HKEY_CURRENT_USER,
@@ -72,7 +103,7 @@ pub fn load_columns(page: Page) -> u64 {
     .and_then(|key| key.read(column_key(page), RRF_RT_REG_QWORD, &mut bytes))
     .ok()
     .filter(|&size| size == bytes.len())
-    .map_or(0, |_| u64::from_le_bytes(bytes))
+    .map(|_| u64::from_le_bytes(bytes))
 }
 
 pub fn save_columns(page: Page, mask: u64) -> io::Result<()> {

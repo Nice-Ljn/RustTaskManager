@@ -146,7 +146,11 @@ impl Key {
     fn new(process: &Process, dpi: u32) -> Self {
         Self {
             id: process.id,
-            window: process.window,
+            window: if process.shared_app_windows {
+                0
+            } else {
+                process.window
+            },
             dpi,
         }
     }
@@ -372,25 +376,21 @@ fn load(key: Key, cache: &mut FileCache) -> Option<Arc<Icon>> {
         return None;
     }
     let mut model = [0u16; 512];
-    if key.window != 0 {
-        let mut owner = 0;
-        unsafe { GetWindowThreadProcessId(key.window as HWND, &mut owner) };
-        if owner == key.id.pid {
-            let window = key.window as HWND;
-            if let Some(icon) = resources::window_identity(window)
-                .and_then(|identity| {
-                    cached_file(
-                        cache,
-                        &format!("shell:AppsFolder\\{identity}"),
-                        key.dpi,
-                        true,
-                    )
-                })
-                .or_else(|| resources::window_artwork(window, scale(ICON_DIP, key.dpi)))
-            {
-                return Some(icon);
-            }
-        }
+    let window = key.window as HWND;
+    if key.window != 0
+        && crate::win::app_window::owner(window) == key.id.pid
+        && let Some(icon) = resources::window_identity(window)
+            .and_then(|identity| {
+                cached_file(
+                    cache,
+                    &format!("shell:AppsFolder\\{identity}"),
+                    key.dpi,
+                    true,
+                )
+            })
+            .or_else(|| resources::window_artwork(window, scale(ICON_DIP, key.dpi)))
+    {
+        return Some(icon);
     }
     let mut length = model.len() as u32;
     if unsafe {
@@ -424,9 +424,7 @@ fn window_icon(key: Key) -> Option<Arc<Icon>> {
         return None;
     }
     let window = key.window as HWND;
-    let mut pid = 0;
-    unsafe { GetWindowThreadProcessId(window, &mut pid) };
-    if pid != key.id.pid {
+    if crate::win::app_window::owner(window) != key.id.pid {
         return None;
     }
     for kind in [ICON_BIG, ICON_SMALL2, ICON_SMALL] {

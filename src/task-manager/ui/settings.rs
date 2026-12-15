@@ -427,6 +427,7 @@ pub(super) fn command(app: &App, id: u16, notification: u16) -> bool {
                         true,
                     );
                 } else {
+                    *app.grids.borrow_mut() = Default::default();
                     app.change_preferences(|p| *p = Preferences::default());
                     {
                         let mut s = app.state.borrow_mut();

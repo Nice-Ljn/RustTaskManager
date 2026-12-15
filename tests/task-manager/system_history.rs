@@ -199,7 +199,13 @@ fn reset_keeps_known_apps_visible_with_new_measurements_only() {
 #[ignore = "read-only Windows SRUM service integration; requires system history"]
 fn live_system_history() {
     let mhz = usage::processor_mhz(None).expect("read Windows processor group MaxMhz");
-    let data = query(false, Some(mhz), &[], &mut window::Period::default());
+    let data = query(
+        false,
+        Some(mhz),
+        &[],
+        &mut window::Period::default(),
+        &|_| {},
+    );
     assert_eq!(
         data.error, None,
         "SRUM service must be available for this integration test"
