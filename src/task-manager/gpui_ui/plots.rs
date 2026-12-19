@@ -5,8 +5,9 @@ pub(super) const COLORS: [u32; 6] = [0x009de0, 0x8665fa, 0xe59214, 0x0ba756, 0xf
 pub(super) const LABELS: [&str; 5] = ["CPU", "内存", "磁盘", "网络", "GPU"];
 #[derive(Default)]
 pub(super) struct Plots {
+    pub(super) memory: crate::model::Memory,
     pub(super) series: HashMap<String, VecDeque<(Instant, f64)>>,
-    selected: Option<ProcessId>,
+    selected: Option<ProcessSelection>,
     time: Option<Instant>,
 }
 impl Plots {
@@ -35,8 +36,11 @@ impl Plots {
             series.pop_front();
         }
     }
-    pub(super) fn selection(&mut self, p: Option<&Process>) {
-        let id = p.map(|p| p.id);
+    pub(super) fn selection(&mut self, p: Option<&Process>, application: bool) {
+        let id = p.map(|p| ProcessSelection {
+            id: p.id,
+            application,
+        });
         if self.selected != id {
             self.series.remove("selected0");
             self.series.remove("selected1");
@@ -56,6 +60,7 @@ impl Plots {
     ) {
         let Some(time) = s.time else { return };
         self.time = Some(time);
+        self.memory = s.memory;
         self.series.retain(|_, v| {
             v.back()
                 .is_some_and(|(t, _)| time.duration_since(*t).as_secs() <= 301)
@@ -70,12 +75,25 @@ impl Plots {
             ("进程", Some(s.process_count as f64)),
             ("线程", Some(s.thread_count as f64)),
             ("句柄", Some(s.handle_count as f64)),
-            ("已提交", Some(s.memory.committed as f64)),
-            ("可用", Some(s.memory.available as f64)),
-            ("缓存", Some(s.memory.cache as f64)),
-            ("分页池", Some(s.memory.paged_pool as f64)),
+            ("压缩内存", s.memory.compressed.map(|v| v as f64)),
         ] {
             self.push(format!("metric:{name}"), v);
+        }
+        if s.memory.total > 0 || s.memory.committed > 0 || s.memory.available > 0 {
+            for (name, value) in [
+                ("已提交", s.memory.committed),
+                ("可用", s.memory.available),
+                (
+                    "缓存",
+                    s.memory
+                        .composition
+                        .map_or(s.memory.cache, |c| c.standby + c.modified),
+                ),
+                ("分页池", s.memory.paged_pool),
+                ("非分页池", s.memory.nonpaged_pool),
+            ] {
+                self.push(format!("metric:{name}"), Some(value as f64));
+            }
         }
         let kernel = s
             .logical_kernel
@@ -94,6 +112,10 @@ impl Plots {
                 ("专用显存", d.dedicated.map(|v| v as f64)),
                 ("共享显存", d.shared.map(|v| v as f64)),
                 ("温度", d.temperature),
+                (
+                    "信号强度",
+                    d.wifi.as_ref().map(|(_, quality)| f64::from(*quality)),
+                ),
             ] {
                 if v.is_some() {
                     self.push(format!("metric:{name}:{}", d.id), v);

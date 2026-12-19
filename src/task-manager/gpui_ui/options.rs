@@ -216,6 +216,7 @@ impl Monitor {
                             .checked(!self.ui.hide_details)
                             .on_click(cx.listener(|this, v: &bool, _, cx| {
                                 this.ui.hide_details = !*v;
+                                this.sync_sampling(cx);
                                 cx.notify();
                             })),
                     ),

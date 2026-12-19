@@ -271,6 +271,77 @@ fn publisher_search_matches_a_whole_app_and_keeps_unknown_publishers_missing() {
 }
 
 #[test]
+fn process_search_matches_image_paths_and_preserves_name_pid_and_app_id() {
+    let mut p = process(17, 0, "worker.exe", "Vendor.Utility!App", true);
+    p.image = Some(r"C:\Program Files\Utility\RenderHost.exe".into());
+    for search in [
+        r"c:\program files\utility",
+        r"UTILITY\RENDERHOST.EXE",
+        "WORKER.EXE",
+        "17",
+        "VENDOR.UTILITY!APP",
+    ] {
+        assert!(matches(&p, search), "query: {search}");
+    }
+    assert!(!matches(&p, "18"));
+    assert!(!matches(&p, "Other.Utility!App"));
+    p.image = None;
+    assert!(!matches(&p, "Program Files"));
+}
+
+#[test]
+fn process_search_preserves_unicode_lowercase_matching() {
+    let mut p = process(17, 0, "ÉDITEUR.EXE", "Vendor.Utility!App", true);
+    p.image = Some(r"C:\Users\ÜBER\Kernel\worker.exe".into());
+    for search in ["éditeur.exe", r"c:\users\über", "ÜBER", "KERNEL"] {
+        assert!(matches(&p, search), "query: {search}");
+    }
+}
+
+#[test]
+fn image_path_search_reveals_only_matching_children_under_the_aggregate_header() {
+    let mut processes = [
+        process(10, 0, "browser.exe", r"C:\browser.exe", true),
+        process(20, 10, "renderer.exe", r"C:\renderer.exe", false),
+        process(30, 20, "worker.exe", r"C:\worker.exe", false),
+    ];
+    processes[0].image = Some(r"C:\Browser\browser.exe".into());
+    processes[1].image = Some(r"C:\Browser\renderer.exe".into());
+    processes[2].image = Some(r"D:\Helpers\Remote\worker.exe".into());
+    let mut apps = Applications::default();
+    let mut rows = Vec::new();
+    apps.rebuild(
+        &mut rows,
+        &processes,
+        Sort::default(),
+        "",
+        true,
+        &[false; 3],
+    );
+    assert_eq!(rows, [Row::Group(Group::App, 1), Row::Application(0)]);
+    assert!(apps.expanded.is_empty());
+    apps.rebuild(
+        &mut rows,
+        &processes,
+        Sort::default(),
+        r"d:\HELPERS\remote",
+        true,
+        &[true; 3],
+    );
+    assert_eq!(
+        rows,
+        [
+            Row::Group(Group::App, 1),
+            Row::Application(0),
+            Row::Child(2)
+        ]
+    );
+    assert_eq!(apps.items[0].summary.memory, Some(30));
+    assert_eq!(apps.items[0].summary.cpu, Some(3.0));
+    assert!(apps.expanded.is_empty());
+}
+
+#[test]
 fn helpers_do_not_cross_an_unrelated_packaged_parent() {
     let app = process(10, 0, "launcher.exe", "launcher", true);
     let other = process(20, 10, "host.exe", "another_pkg!App", false);
@@ -392,4 +463,93 @@ fn classic_app_ids_group_registered_members_and_separate_other_app_trees() {
         assert!(rows.contains(&Row::Group(Group::Background, 3)));
         records.reverse();
     }
+}
+
+#[test]
+fn registered_application_expansion_survives_its_representative_exiting() {
+    let mut records = vec![
+        process(10, 0, "host.exe", "Vendor.Profile", true),
+        process(20, 0, "host.exe", "Vendor.Profile", true),
+        process(30, 20, "helper.exe", "Vendor.Profile", false),
+    ];
+    let mut apps = Applications::default();
+    let mut rows = Vec::new();
+    apps.rebuild(&mut rows, &records, Sort::default(), "", false, &[false; 3]);
+    let previous = apps.items[0].summary.id;
+    apps.expanded.insert(previous);
+    apps.rebuild(&mut rows, &records, Sort::default(), "", false, &[false; 3]);
+    assert_eq!(rows.len(), 4);
+
+    records.remove(0);
+    apps.rebuild(&mut rows, &records, Sort::default(), "", false, &[false; 3]);
+    assert_eq!(apps.items[0].summary.id, records[0].id);
+    assert!(!apps.expanded.contains(&previous));
+    assert!(apps.expanded.contains(&records[0].id));
+    assert!(matches!(
+        &rows[..],
+        [Row::Application(0), Row::Child(_), Row::Child(_)]
+    ));
+    let mut pids: Vec<_> = rows
+        .iter()
+        .filter_map(|row| match *row {
+            Row::Child(index) => Some(records[index].id.pid),
+            _ => None,
+        })
+        .collect();
+    pids.sort_unstable();
+    assert_eq!(pids, [20, 30]);
+}
+
+#[test]
+fn application_expansion_does_not_migrate_across_sessions_or_executable_paths() {
+    for (key, session) in [
+        ("Vendor.Profile", 2),
+        (r"C:\Browser\host.exe", 1),
+        ("C:/Browser/host.exe", 1),
+    ] {
+        let mut records = vec![
+            process(10, 0, "host.exe", key, true),
+            process(11, 10, "helper.exe", key, false),
+            process(20, 0, "host.exe", key, true),
+            process(21, 20, "helper.exe", key, false),
+        ];
+        for p in &mut records[2..] {
+            p.session = Some(session);
+        }
+        let mut apps = Applications::default();
+        let mut rows = Vec::new();
+        apps.rebuild(&mut rows, &records, Sort::default(), "", false, &[false; 3]);
+        assert_eq!(apps.items.len(), 2);
+        let previous = records[0].id;
+        apps.expanded.insert(previous);
+        apps.rebuild(&mut rows, &records, Sort::default(), "", false, &[false; 3]);
+        assert_eq!(rows.len(), 4);
+
+        records = records.split_off(2);
+        apps.rebuild(&mut rows, &records, Sort::default(), "", false, &[false; 3]);
+        assert_eq!(rows, [Row::Application(0)], "{key}, session {session}");
+        assert!(apps.expanded.is_empty(), "{key}, session {session}");
+    }
+}
+
+#[test]
+fn registered_application_expansion_does_not_follow_a_reused_pid() {
+    let mut records = [
+        process(10, 0, "host.exe", "Vendor.Profile", true),
+        process(20, 10, "helper.exe", "Vendor.Profile", false),
+    ];
+    let mut apps = Applications::default();
+    let mut rows = Vec::new();
+    apps.rebuild(&mut rows, &records, Sort::default(), "", false, &[false; 3]);
+    let previous = records[0].id;
+    apps.expanded.insert(previous);
+    apps.rebuild(&mut rows, &records, Sort::default(), "", false, &[false; 3]);
+    assert_eq!(rows.len(), 3);
+
+    for p in &mut records {
+        p.id.started += 100;
+    }
+    apps.rebuild(&mut rows, &records, Sort::default(), "", false, &[false; 3]);
+    assert_eq!(rows, [Row::Application(0)]);
+    assert!(apps.expanded.is_empty());
 }

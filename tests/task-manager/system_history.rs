@@ -1,5 +1,32 @@
 use super::*;
 
+#[test]
+fn timeline_excludes_its_end_and_assigns_boundary_records_only_once() {
+    let edges = [100, 200, 400];
+    for (seconds, expected) in [
+        (99, None),
+        (100, Some(0)),
+        (199, Some(0)),
+        (200, Some(1)),
+        (399, Some(1)),
+        (400, None),
+    ] {
+        let st = date((11_644_473_600 + seconds) * 10_000_000);
+        assert_eq!(bucket_index(&st, &edges).unwrap(), expected);
+    }
+    assert!(bucket_index(&SYSTEMTIME::default(), &edges).is_err());
+}
+
+#[test]
+fn timeline_rejects_invalid_dates_before_contacting_windows() {
+    for edges in [&[][..], &[10], &[10, 10], &[20, 10], &[0, u64::MAX]] {
+        assert_eq!(
+            timeline(false, edges).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+    }
+}
+
 fn field(id: u32, kind: u32, value: u64) -> Field {
     Field {
         id,

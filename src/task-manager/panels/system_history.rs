@@ -1,6 +1,8 @@
 //! Read-only SRUM service access. The private ABI is loaded dynamically and
 //! restricted to Windows x64; unsupported providers produce an explicit error.
 mod apps;
+mod names;
+pub(crate) use names::localize;
 mod usage;
 mod window;
 
@@ -14,7 +16,7 @@ use windows_sys::Win32::{
     System::{
         Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize},
         LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW},
-        Time::FileTimeToSystemTime,
+        Time::{FileTimeToSystemTime, SystemTimeToFileTime},
     },
 };
 
@@ -143,10 +145,37 @@ fn query(
         )
     });
     match result {
-        Ok(rows) => summary.entries = rows,
+        Ok(mut rows) => {
+            localize(&mut rows);
+            summary.entries = rows;
+        }
         Err(e) => summary.error = Some(e.raw_os_error().unwrap_or(13)),
     }
     summary
+}
+
+pub(crate) fn totals(days: &[Vec<Entry>]) -> Vec<Entry> {
+    let mut entries = HashMap::new();
+    let add = |a: Option<u64>, b: Option<u64>| match (a, b) {
+        (Some(a), Some(b)) => Some(a.saturating_add(b)),
+        _ => a.or(b),
+    };
+    for row in days.iter().flatten() {
+        entries
+            .entry(row.key.clone())
+            .and_modify(|e: &mut Entry| {
+                e.cpu_available |= row.cpu_available;
+                e.cpu = e.cpu.saturating_add(row.cpu);
+                e.system_network_total = add(e.network(), row.network());
+                e.received = add(e.received, row.received);
+                e.sent = add(e.sent, row.sent);
+                e.metered = add(e.metered, row.metered);
+                e.unmetered = add(e.unmetered, row.unmetered);
+                e.tile_bytes = add(e.tile_bytes, row.tile_bytes);
+            })
+            .or_insert_with(|| row.clone());
+    }
+    entries.into_values().collect()
 }
 
 fn read(
@@ -157,6 +186,62 @@ fn read(
     known_apps: &[Entry],
     preview: &dyn Fn(&apps::Catalog),
 ) -> io::Result<Vec<Entry>> {
+    read_range(all, (start, end), mhz, known_apps, preview, &[])?
+        .pop()
+        .ok_or_else(invalid)
+}
+
+/// Aggregate all providers by UTC timestamp in half-open Unix-second intervals.
+pub(crate) fn timeline(all: bool, edges: &[u64]) -> io::Result<Vec<Vec<Entry>>> {
+    if edges.len() < 2 || edges.windows(2).any(|w| w[0] >= w[1]) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let at = |s: u64| {
+        s.checked_add(11_644_473_600)
+            .and_then(|n| n.checked_mul(10_000_000))
+            .filter(|n| *n <= i64::MAX as u64)
+            .map(date)
+            .ok_or(io::ErrorKind::InvalidInput)
+    };
+    let range = (at(edges[0])?, at(edges[edges.len() - 1])?);
+    read_range(
+        all,
+        (&range.0, &range.1),
+        usage::processor_mhz(None),
+        &[],
+        &|_| {},
+        edges,
+    )
+}
+
+fn bucket_index(time: &SYSTEMTIME, edges: &[u64]) -> io::Result<Option<usize>> {
+    if edges.is_empty() {
+        return Ok(Some(0));
+    }
+    let mut ft = FILETIME::default();
+    if unsafe { SystemTimeToFileTime(time, &mut ft) } == 0 {
+        return Err(invalid());
+    }
+    let seconds = window::unix_seconds(crate::win::ticks(ft));
+    let index = edges.partition_point(|&edge| edge <= seconds);
+    Ok(index.checked_sub(1).filter(|_| index < edges.len()))
+}
+
+#[derive(Default)]
+struct Bucket {
+    rows: HashMap<String, Usage>,
+    notifications: HashMap<String, Usage>,
+    hosts: [CostBytes; 2],
+}
+
+fn read_range(
+    all: bool,
+    (start, end): (&SYSTEMTIME, &SYSTEMTIME),
+    mhz: Option<u32>,
+    known_apps: &[Entry],
+    preview: &dyn Fn(&apps::Catalog),
+    edges: &[u64],
+) -> io::Result<Vec<Vec<Entry>>> {
     if !cfg!(target_arch = "x86_64") || size_of::<Record>() != 64 || size_of::<Field>() != 24 {
         return Err(io::Error::from_raw_os_error(50));
     }
@@ -195,9 +280,10 @@ fn read(
         preview(catalog);
     }
     let user_sid = all.then(current_user_sid).flatten();
-    let mut rows = HashMap::new();
-    let mut hosts = [CostBytes::default(); 2];
-    let mut load = |provider, rows: &mut HashMap<String, Usage>| -> io::Result<()> {
+    let mut buckets: Vec<Bucket> = std::iter::repeat_with(Bucket::default)
+        .take(edges.len().saturating_sub(1).max(1))
+        .collect();
+    let mut load = |provider| -> io::Result<()> {
         let mut ptr = null_mut();
         let code = unsafe {
             query(
@@ -226,6 +312,15 @@ fn read(
             if record.app_type > 2 || record.identity.is_null() {
                 continue;
             }
+            let Some(index) = bucket_index(&record.time, edges)? else {
+                continue;
+            };
+            let bucket = &mut buckets[index];
+            let rows = if provider == 2 {
+                &mut bucket.notifications
+            } else {
+                &mut bucket.rows
+            };
             if record.count > 256 || (record.count != 0 && record.fields.is_null()) {
                 return Err(invalid());
             }
@@ -259,36 +354,48 @@ fn read(
             } else {
                 unsafe { std::slice::from_raw_parts(record.fields, record.count as usize) }
             };
-            row.accumulate(provider, fields, &mut hosts)?;
+            row.accumulate(provider, fields, &mut bucket.hosts)?;
         }
         Ok(())
     };
-    load(0, &mut rows)?;
-    load(1, &mut rows)?;
+    load(0)?;
+    load(1)?;
     // The WPN provider is optional. Discard its whole result on a schema
     // mismatch without dropping independently validated CPU/network data.
-    let mut notification_rows = HashMap::new();
-    let notifications_available = load(2, &mut notification_rows).is_ok();
-    if notifications_available {
-        usage::deduct_notification_traffic(&mut rows, hosts);
-        for (key, notification) in notification_rows {
-            match rows.entry(key) {
-                std::collections::hash_map::Entry::Occupied(mut app) => {
-                    app.get_mut().merge(notification)
-                }
-                std::collections::hash_map::Entry::Vacant(app) => {
-                    app.insert(notification);
+    let notifications_available = load(2).is_ok();
+    Ok(buckets
+        .into_iter()
+        .map(|bucket| {
+            let Bucket {
+                mut rows,
+                notifications,
+                hosts,
+            } = bucket;
+            if notifications_available {
+                usage::deduct_notification_traffic(&mut rows, hosts);
+                for (key, notification) in notifications {
+                    match rows.entry(key) {
+                        std::collections::hash_map::Entry::Occupied(mut app) => {
+                            app.get_mut().merge(notification)
+                        }
+                        std::collections::hash_map::Entry::Vacant(app) => {
+                            app.insert(notification);
+                        }
+                    }
                 }
             }
-        }
-    }
-    retain_reset_rows(&mut rows, known_apps);
-    if let Some(catalog) = catalog {
-        catalog.apply(&mut rows);
-    }
-    Ok(rows
-        .into_iter()
-        .map(|(key, app)| app.finish(key, mhz, notifications_available))
+            retain_reset_rows(&mut rows, known_apps);
+            if let Some(catalog) = &catalog {
+                if edges.is_empty() {
+                    catalog.apply(&mut rows);
+                } else {
+                    catalog.map_recorded(&mut rows);
+                }
+            }
+            rows.into_iter()
+                .map(|(key, app)| app.finish(key, mhz, notifications_available))
+                .collect()
+        })
         .collect())
 }
 

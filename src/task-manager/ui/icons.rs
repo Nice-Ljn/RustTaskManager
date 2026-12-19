@@ -355,6 +355,27 @@ fn worker(window: HWND) -> Option<Worker> {
 }
 
 type FileCache = HashMap<(String, u32), (Instant, Option<Arc<Icon>>)>;
+
+/// Reuses the native process icon resolution path for the GPUI list renderer.
+/// The caller owns this loader on its background thread.
+#[derive(Default)]
+pub(crate) struct PngLoader {
+    files: FileCache,
+}
+
+impl PngLoader {
+    pub(crate) fn identity(&mut self, identity: &str, dpi: u32) -> Option<Vec<u8>> {
+        let source = resources::Source::Identity(identity.into());
+        let icon = resources::load_source(&source, dpi)?;
+        raster::png(&icon)
+    }
+
+    pub(crate) fn process(&mut self, process: &Process, dpi: u32) -> Option<Vec<u8>> {
+        let icon = load(Key::new(process, dpi), &mut self.files)?;
+        raster::png(&icon)
+    }
+}
+
 fn load(key: Key, cache: &mut FileCache) -> Option<Arc<Icon>> {
     let process =
         owned(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, key.id.pid) }).ok()?;

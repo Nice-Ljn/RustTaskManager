@@ -6,17 +6,17 @@ struct Graph {
     key: String,
 }
 
-fn available(value: Option<&str>) -> String {
-    value.filter(|s| !s.trim().is_empty()).unwrap_or("—").into()
-}
-
-fn link_speed(bits: Option<u64>) -> String {
-    match bits {
-        Some(n) if n >= 1_000_000_000 => format!("{:.1} Gbps", n as f64 / 1e9),
-        Some(n) if n >= 1_000_000 => format!("{:.1} Mbps", n as f64 / 1e6),
-        Some(n) => format!("{:.1} Kbps", n as f64 / 1e3),
-        None => "—".into(),
-    }
+pub(super) fn metric_columns(kind: DeviceKind, width: f32, count: usize) -> usize {
+    let min_width = match kind {
+        DeviceKind::Gpu | DeviceKind::Npu => 235.,
+        DeviceKind::Memory => 205.,
+        _ => 165.,
+    };
+    let max = match kind {
+        DeviceKind::Memory => 3,
+        _ => 5,
+    };
+    ((width / min_width) as usize).clamp(1, max.min(count.max(1)))
 }
 
 impl Monitor {
@@ -56,7 +56,7 @@ impl Monitor {
                 );
                 rows
             }
-            DeviceKind::Memory => ["已提交", "可用", "缓存", "分页池"]
+            DeviceKind::Memory => ["已提交", "可用", "缓存", "分页池", "非分页池", "压缩内存"]
                 .into_iter()
                 .map(|name| self.graph(name, format!("metric:{name}"), size))
                 .collect(),
@@ -69,7 +69,20 @@ impl Monitor {
                 ));
                 rows
             }
-            DeviceKind::Network => self.io_graphs(d),
+            DeviceKind::Network => {
+                let mut rows = self.io_graphs(d);
+                if d.network
+                    .as_ref()
+                    .is_some_and(|info| info.link_type == "Wi-Fi")
+                {
+                    rows.push(self.graph(
+                        "信号强度",
+                        format!("metric:信号强度:{}", d.id),
+                        |v| percentage(Some(v)),
+                    ));
+                }
+                rows
+            }
             DeviceKind::Gpu | DeviceKind::Npu => {
                 let names = if d.kind == DeviceKind::Npu {
                     ["专用内存", "共享内存"]
@@ -89,116 +102,13 @@ impl Monitor {
         }
     }
 
-    fn stats(&self, device: &Device) -> Vec<(&'static str, String)> {
-        match device.kind {
-            DeviceKind::Cpu => vec![
-                ("逻辑处理器", self.logical_count.to_string()),
-                ("进程", self.process_count.to_string()),
-                ("线程", self.ui.threads.to_string()),
-                ("正常运行时间", available(Some(&self.ui.uptime))),
-            ],
-            DeviceKind::Memory => vec![
-                ("使用中", bytes(Some(self.memory_used), false)),
-                ("总计", bytes(Some(self.memory_total), false)),
-            ],
-            DeviceKind::Disk => {
-                let info = device.disk.as_deref();
-                let yes_no = |flag| match flag {
-                    Some(true) => "是".to_string(),
-                    Some(false) => "否".to_string(),
-                    None => "—".to_string(),
-                };
-                vec![
-                    (
-                        "磁盘类型",
-                        available(info.and_then(|i| i.media_type.as_deref())),
-                    ),
-                    ("容量", bytes(info.and_then(|i| i.capacity), false)),
-                    ("已格式化", bytes(info.and_then(|i| i.formatted), false)),
-                    ("系统磁盘", yes_no(info.and_then(|i| i.system))),
-                    ("页面文件", yes_no(info.and_then(|i| i.pagefile))),
-                ]
-            }
-            DeviceKind::Network => {
-                let info = device.network.as_deref();
-                let mut rows = vec![
-                    ("连接类型", available(info.map(|i| i.link_type))),
-                    (
-                        "接收链路速率",
-                        link_speed(info.and_then(|i| i.receive_link)),
-                    ),
-                    (
-                        "发送链路速率",
-                        link_speed(info.and_then(|i| i.transmit_link)),
-                    ),
-                    (
-                        "物理地址",
-                        available(info.map(|i| i.physical_address.as_ref())),
-                    ),
-                    ("IPv4 地址", available(info.map(|i| i.ipv4.as_ref()))),
-                    ("IPv6 地址", available(info.map(|i| i.ipv6.as_ref()))),
-                ];
-                if info.is_some_and(|i| i.link_type == "Wi-Fi") {
-                    rows.push((
-                        "SSID",
-                        available(device.wifi.as_ref().map(|(ssid, _)| ssid.as_ref())),
-                    ));
-                    rows.push((
-                        "信号强度",
-                        device
-                            .wifi
-                            .as_ref()
-                            .map_or_else(|| "—".into(), |(_, quality)| format!("{quality}%")),
-                    ));
-                }
-                rows
-            }
-            DeviceKind::Gpu | DeviceKind::Npu => {
-                let info = device.accelerator.as_deref();
-                let mut rows = vec![
-                    (
-                        "专用内存容量",
-                        bytes(info.and_then(|i| i.dedicated_capacity), false),
-                    ),
-                    (
-                        "共享内存容量",
-                        bytes(info.and_then(|i| i.shared_capacity), false),
-                    ),
-                    (
-                        "驱动版本",
-                        available(info.and_then(|i| i.driver_version.as_deref())),
-                    ),
-                    (
-                        "驱动日期",
-                        available(info.and_then(|i| i.driver_date.as_deref())),
-                    ),
-                    (
-                        "驱动模型",
-                        available(info.and_then(|i| i.driver_model.as_deref())),
-                    ),
-                    (
-                        "物理位置",
-                        available(info.and_then(|i| i.location.as_deref())),
-                    ),
-                ];
-                if device.kind == DeviceKind::Gpu {
-                    rows.push((
-                        "Direct3D 功能级别",
-                        available(info.and_then(|i| i.feature_level.as_deref())),
-                    ));
-                }
-                rows
-            }
-        }
-    }
-
     fn breakdown(&self, d: &Device, expanded: bool) -> Vec<Graph> {
         let percent = |v| percentage(Some(v));
         match d.kind {
             DeviceKind::Cpu => (0..self.ui.cores)
                 .map(|j| self.graph(format!("CPU {j}"), format!("core{j}"), percent))
                 .collect(),
-            DeviceKind::Gpu | DeviceKind::Npu => d
+            DeviceKind::Gpu | DeviceKind::Npu if expanded => d
                 .engines
                 .iter()
                 .map(|(name, _)| {
@@ -339,28 +249,58 @@ impl Monitor {
         let mut result = Vec::new();
         let cpu = device.kind == DeviceKind::Cpu;
         let breakdown = self.breakdown(device, expanded);
-        if !expanded || breakdown.is_empty() {
-            let metrics = self.metrics(device);
+        let accelerator = matches!(device.kind, DeviceKind::Gpu | DeviceKind::Npu);
+        if !expanded || breakdown.is_empty() || accelerator {
+            let mut metrics = self.metrics(device);
+            if accelerator && expanded {
+                metrics.insert(
+                    0,
+                    self.graph("利用率", format!("device:{}", device.id), |v| {
+                        percentage(Some(v))
+                    }),
+                );
+            }
             let h = if cpu {
                 (height - 430.).clamp(210., 460.)
+            } else if device.kind == DeviceKind::Memory {
+                (height - 510.).clamp(190., 420.)
+            } else if accelerator {
+                (height * 0.42).clamp(185., 400.)
             } else {
                 (height * 0.49).clamp(220., 520.)
             };
-            result.push(self.main_chart(device, h, cx));
-            let cols = if device.kind == DeviceKind::Memory {
-                2
-            } else {
-                metrics.len().max(1)
-            };
+            if !expanded || breakdown.is_empty() {
+                result.push(self.main_chart(device, h, cx));
+            }
+            if device.kind == DeviceKind::Memory {
+                result.push(composition::memory_bar(self.plots.memory, cx));
+            }
+            let cols = metric_columns(device.kind, width, metrics.len());
             for row in metrics.chunks(cols) {
                 result.push(
                     div()
                         .h_flex()
                         .mt(px(10.))
-                        .h(px(if cpu { 112. } else { 124. }))
+                        .h(px(if accelerator { 148. } else { 112. }))
                         .gap(px(10.))
                         .flex_shrink_0()
                         .children(row.iter().map(|Graph { name, reading, key }| {
+                            let info = device.accelerator.as_deref();
+                            let limit = match name.as_str() {
+                                "已提交" => Some(self.plots.memory.commit_limit),
+                                "专用显存" | "专用内存" => {
+                                    info.and_then(|i| i.dedicated_capacity)
+                                }
+                                "共享显存" | "共享内存" => {
+                                    info.and_then(|i| i.shared_capacity)
+                                }
+                                _ => None,
+                            }
+                            .filter(|&n| n > 0);
+                            let label = limit.map_or_else(
+                                || reading.clone(),
+                                |n| format!("{reading} / {}", bytes(Some(n), false)),
+                            );
                             card(cx)
                                 .v_flex()
                                 .flex_1()
@@ -387,9 +327,29 @@ impl Monitor {
                                                 .text_color(cx.theme().muted_foreground)
                                                 .child(clipped(
                                                     gpui::SharedString::from(key.clone()),
-                                                    reading.clone(),
+                                                    label,
                                                 )),
                                         ),
+                                )
+                                .when_some(
+                                    limit.zip(self.plots.current(key)),
+                                    |cell, (capacity, used)| {
+                                        let share = (used / capacity as f64).clamp(0., 1.) as f32;
+                                        cell.child(
+                                            div()
+                                                .w_full()
+                                                .h(px(5.))
+                                                .rounded_full()
+                                                .bg(cx.theme().muted)
+                                                .child(
+                                                    div()
+                                                        .h_full()
+                                                        .rounded_full()
+                                                        .w(gpui::relative(share))
+                                                        .bg(rgb(COLORS[index(device)])),
+                                                ),
+                                        )
+                                    },
                                 )
                                 .child(div().flex_1().min_h_0().child(self.plot(
                                     key.clone(),
@@ -411,13 +371,24 @@ impl Monitor {
                     _ => 4,
                 }
             } else if cpu {
-                if width >= 1260. { 8 } else { 6 }
+                if width >= 840. {
+                    8
+                } else if width >= 690. {
+                    6
+                } else {
+                    4
+                }
             } else {
                 2
             };
             let rows = breakdown.len().div_ceil(cols);
             let h = if expanded {
-                ((height - 70.) / rows as f32).clamp(100., 460.)
+                let header = if accelerator {
+                    if width < 940. { 316. } else { 158. }
+                } else {
+                    0.
+                };
+                ((height - 70. - header) / rows as f32).clamp(100., 460.)
             } else if cpu {
                 80.
             } else {
@@ -433,7 +404,7 @@ impl Monitor {
                 card(cx)
                     .v_flex()
                     .flex_shrink_0()
-                    .mt(px(if expanded { 0. } else { 10. }))
+                    .mt(px(if expanded && !accelerator { 0. } else { 10. }))
                     .px_4()
                     .pb_2()
                     .child(
@@ -466,33 +437,6 @@ impl Monitor {
                     .children(self.chart_rows(device, &breakdown, cols, h, cx))
                     .into_any_element(),
             );
-        }
-        if expanded || !cpu {
-            let stats = self.stats(device);
-            for row in stats.chunks(4) {
-                result.push(
-                    div()
-                        .h_flex()
-                        .mt_3()
-                        .px_3()
-                        .gap_3()
-                        .flex_shrink_0()
-                        .children(row.iter().map(|(name, value)| {
-                            div()
-                                .v_flex()
-                                .flex_1()
-                                .min_w_0()
-                                .child(div().text_color(cx.theme().muted_foreground).child(*name))
-                                .child(
-                                    div()
-                                        .h_flex()
-                                        .text_size(px(16.))
-                                        .child(clipped(*name, value.clone())),
-                                )
-                        }))
-                        .into_any_element(),
-                );
-            }
         }
         result
     }

@@ -31,6 +31,54 @@ pub(super) fn scaled(source: &Icon, size: i32) -> Option<Arc<Icon>> {
     }
 }
 
+/// Encodes the resolved Shell icon as PNG for GPUI's image element.
+pub(super) fn png(source: &Icon) -> Option<Vec<u8>> {
+    use windows::Win32::{
+        Graphics::Imaging::{
+            CLSID_WICImagingFactory, GUID_WICPixelFormat32bppBGRA, IWICBitmapSource,
+            IWICImagingFactory, WICConvertBitmapSource,
+        },
+        System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance},
+        UI::WindowsAndMessaging::HICON,
+    };
+
+    unsafe {
+        let factory: IWICImagingFactory =
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+        let bitmap = factory.CreateBitmapFromHICON(HICON(source.handle())).ok()?;
+        let bitmap: &IWICBitmapSource = (&bitmap).into();
+        let bitmap = WICConvertBitmapSource(&GUID_WICPixelFormat32bppBGRA, bitmap).ok()?;
+        let (mut width, mut height) = (0, 0);
+        bitmap.GetSize(&mut width, &mut height).ok()?;
+        if width == 0 || height == 0 || width > 256 || height > 256 {
+            return None;
+        }
+        let mut pixels = vec![0; (width * height * 4) as usize];
+        bitmap.CopyPixels(null(), width * 4, &mut pixels).ok()?;
+        for pixel in pixels.chunks_exact_mut(4) {
+            pixel.swap(0, 2);
+        }
+        encode_png(width, height, &pixels)
+    }
+}
+
+pub(super) fn encode_png(width: u32, height: u32, rgba: &[u8]) -> Option<Vec<u8>> {
+    let mut bytes = Vec::with_capacity(rgba.len() / 2);
+    {
+        let mut encoder = png::Encoder::new(&mut bytes, width, height);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder.set_compression(png::Compression::Fast);
+        let mut writer = encoder.write_header().ok()?;
+        writer.write_image_data(rgba).ok()?;
+    }
+    Some(bytes)
+}
+
+#[cfg(test)]
+#[path = "../../../../tests/task-manager/icon-png.rs"]
+mod tests;
+
 pub(super) fn shell_image(name: &str, size: i32) -> Option<Arc<Icon>> {
     use windows::{
         Win32::{Foundation::SIZE, Graphics::Gdi::HPALETTE},

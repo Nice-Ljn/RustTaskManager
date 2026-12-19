@@ -29,6 +29,7 @@ The standalone Windows 11 Rust Task Manager uses the MSVC Rust toolchain, C++ Bu
 - regenerate application icon (Windows 11): `powershell -NoProfile -File assets/task-manager-icon.ps1`. The normal build embeds the checked-in ICO using `winresource` and the Windows SDK resource compiler.
 - run: `.\target\release\rust-task-manager.exe`.
 - test: `cargo test --locked`.
+- Release GPUI sidebar check: `python tests/task-manager/probe_gpui_details.py --report output/task-manager/verification/gpui-details.json`. Requires Pillow (`python -m pip install Pillow`) and a visible multi-process app group.
 - bounded process I/O UI probe without UAC: `python tests/task-manager/probe_io_parity.py --rust-only` (uses a temporary rate-limited Microsoft download; does not open the native Task Manager).
 - concurrent disk percentage UI check: `python tests/task-manager/probe_disk_percent.py` (normal/high refresh, visible Disk column, two temporary local files, no UAC or network).
 - read-only SRUM integration test: `cargo test --locked live_system_history -- --ignored --nocapture` (requires Windows SRUM service and existing history; the reset check writes only a temporary settings copy and reads it with Windows.Data.Json).

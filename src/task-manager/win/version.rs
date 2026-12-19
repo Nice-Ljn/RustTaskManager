@@ -9,6 +9,29 @@ use windows_sys::Win32::Storage::FileSystem::{
 use windows_sys::core::w;
 
 pub fn version_string(path: &Path, field: &str) -> Option<Arc<str>> {
+    let (version, translations) = version_info(path)?;
+    string(&version, *translations.first()?, field)
+}
+
+pub(crate) fn chinese_name(path: &Path) -> Option<Arc<str>> {
+    let (version, mut translations) = version_info(path)?;
+    // A file may list English first even on a Chinese system.
+    translations.sort_by_key(|(lang, _)| lang & 0x3ff != 4);
+    for field in ["FileDescription", "ProductName"] {
+        for &translation in &translations {
+            if let Some(name) = string(&version, translation, field)
+                && name.chars().any(|c| ('一'..='鿿').contains(&c))
+                && !name.chars().any(char::is_control)
+            {
+                return Some(name);
+            }
+        }
+    }
+    None
+}
+
+type Translation = (u16, u16);
+fn version_info(path: &Path) -> Option<(Vec<u32>, Vec<Translation>)> {
     use std::path::{Component, Prefix};
     // Resolve metadata only on local executable paths. A registry command may be a UNC path.
     if !matches!(path.components().next(), Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)))
@@ -44,8 +67,19 @@ pub fn version_string(path: &Path, field: &str) -> Option<Arc<str>> {
     {
         return None;
     }
-    let language = unsafe { pointer.cast::<u16>().read_unaligned() };
-    let page = unsafe { pointer.cast::<u16>().add(1).read_unaligned() };
+    let translations = (0..(length as usize / 4).min(64))
+        .map(|index| {
+            let pair = unsafe { pointer.cast::<u16>().add(index * 2) };
+            unsafe { (pair.read_unaligned(), pair.add(1).read_unaligned()) }
+        })
+        .collect();
+    Some((version, translations))
+}
+
+fn string(version: &[u32], (language, page): Translation, field: &str) -> Option<Arc<str>> {
+    let block = version.as_ptr().cast();
+    let mut pointer = null_mut();
+    let mut length = 0;
     let name = wide(&format!(
         "\\StringFileInfo\\{language:04x}{page:04x}\\{field}"
     ));

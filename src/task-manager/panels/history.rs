@@ -48,6 +48,11 @@ pub(super) enum SystemAppKind {
 }
 
 impl Entry {
+    pub(crate) fn is_packaged(&self) -> bool {
+        matches!(self.system_kind, Some(SystemAppKind::Packaged))
+            || (self.system_kind.is_none() && self.key.contains('!') && !self.key.contains('\\'))
+    }
+
     pub fn local(&self) -> bool {
         self.local
     }

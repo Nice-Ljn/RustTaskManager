@@ -3,6 +3,29 @@ use super::*;
 const TTL: Duration = Duration::from_secs(60);
 
 #[test]
+fn on_demand_loaders_do_not_prefetch_and_discard_late_startup_results() {
+    let data = PageData::on_demand(std::ptr::null_mut()).unwrap();
+    assert!(data.history.slot.lock().unwrap().key.is_none());
+    let revision = {
+        let mut slot = data.startup.slot.lock().unwrap();
+        assert!(slot.key.is_none());
+        assert!(slot.request((), TTL));
+        slot.revision
+    };
+    data.release_startup();
+    let mut slot = data.startup.slot.lock().unwrap();
+    assert!(!slot.publish(
+        revision,
+        StartupList {
+            entries: Arc::from([]),
+            firmware_post_ms: None
+        },
+        true
+    ));
+    assert!(slot.request((), TTL));
+}
+
+#[test]
 fn history_preview_is_replaced_once_and_complete_rows_stay_during_refresh() {
     let mut slot = Slot::default();
     assert!(slot.request(false, TTL));

@@ -1,5 +1,5 @@
 mod dump_result;
-mod icons;
+pub(crate) mod icons;
 mod layout_settings;
 pub(crate) mod page_data;
 mod performance;
@@ -7,6 +7,7 @@ mod processes;
 mod settings;
 mod style;
 mod tables;
+pub(crate) use tables::{local_date, local_filetime};
 #[cfg(test)]
 #[path = "../../tests/task-manager/ui.rs"]
 mod tests;

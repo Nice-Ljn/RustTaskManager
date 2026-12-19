@@ -1,5 +1,5 @@
 use super::*;
-use crate::model::ProcessId;
+use crate::model::{ProcessId, Row};
 
 #[test]
 fn expanded_charts_survive_refresh_but_reset_on_device_switch_or_removal() {
@@ -170,10 +170,54 @@ fn selected_charts_reset_when_windows_reuses_a_pid() {
             process.id.started += 1;
             process.cpu = Some(8.);
         }
-        plots.selection(Some(&process));
+        plots.selection(Some(&process), false);
         assert_eq!(plots.series["selected0"].len(), if n == 1 { 2 } else { 1 });
     }
     assert_eq!(plots.series["selected0"][0].1, 8.);
+}
+
+#[test]
+fn selected_charts_reset_between_an_application_and_its_representative_child() {
+    let mut plots = Plots::default();
+    let start = std::time::Instant::now();
+    let summary = Process {
+        id: ProcessId {
+            pid: 10,
+            started: 5,
+        },
+        cpu: Some(13.),
+        memory: Some(900),
+        ..Default::default()
+    };
+    let representative = Process {
+        cpu: Some(4.),
+        memory: Some(400),
+        ..summary.clone()
+    };
+    for second in 0..2 {
+        let snapshot = Snapshot {
+            time: Some(start + Duration::from_secs(second)),
+            ..Default::default()
+        };
+        plots.capture(&snapshot, [None; 5], None, None);
+        plots.selection(Some(&summary), true);
+    }
+    assert_eq!(plots.series["selected0"].len(), 2);
+    let snapshot = Snapshot {
+        time: Some(start + Duration::from_secs(2)),
+        ..Default::default()
+    };
+    plots.capture(&snapshot, [None; 5], None, None);
+    plots.selection(Some(&representative), false);
+    assert_eq!(plots.series["selected0"].len(), 1);
+    assert_eq!(plots.series["selected0"][0].1, 4.);
+    assert_eq!(plots.series["selected1"].len(), 1);
+    assert_eq!(plots.series["selected1"][0].1, 400.);
+
+    plots.selection(Some(&summary), true);
+    assert_eq!(plots.series["selected0"].len(), 1);
+    assert_eq!(plots.series["selected0"][0].1, 13.);
+    assert_eq!(plots.series["selected1"][0].1, 900.);
 }
 
 #[test]
@@ -212,28 +256,306 @@ fn filters_by_name_path_and_pid_then_sorts_updated_rows() {
     table.query = "one".into();
     table.sort = (2, ColumnSort::Descending);
     table.rebuild();
-    assert_eq!(table.visible, [1, 0]);
+    assert_eq!(table.visible, [Row::Process(1), Row::Process(0)]);
     table.items[0].cpu = Some(12.);
     table.rebuild();
-    assert_eq!(table.visible, [0, 1]);
+    assert_eq!(table.visible, [Row::Process(0), Row::Process(1)]);
     table.query = "9".into();
     table.rebuild();
-    assert_eq!(table.visible, [1]);
+    assert_eq!(table.visible, [Row::Process(1)]);
     table.group_filter = Some(Group::System);
     table.rebuild();
-    assert_eq!(table.visible, [1]);
+    assert_eq!(table.visible, [Row::Process(1)]);
     table.group_filter = Some(Group::App);
     table.rebuild();
     assert!(table.visible.is_empty());
     table.query.clear();
     table.rebuild();
-    assert_eq!(table.visible, [0]);
+    assert_eq!(table.visible, [Row::Process(0)]);
     table.group_filter = Some(Group::Background);
     table.rebuild();
-    assert_eq!(table.visible, [2]);
+    assert_eq!(table.visible, [Row::Process(2)]);
     table.group_filter = None;
     table.rebuild();
-    assert_eq!(table.visible, [0, 1, 2]);
+    assert_eq!(
+        table.visible,
+        [Row::Process(0), Row::Process(1), Row::Process(2)]
+    );
+}
+
+fn application_table() -> Processes {
+    let process = |pid, parent_pid, name: &str, group, cpu, memory| Process {
+        id: ProcessId {
+            pid,
+            started: u64::from(pid),
+        },
+        parent_pid,
+        name: name.into(),
+        group,
+        session: Some(1),
+        cpu: Some(cpu),
+        memory: Some(memory),
+        ..Default::default()
+    };
+    let mut table = Processes::new();
+    table.items = vec![
+        process(10, 0, "Browser", Group::App, 2., 100),
+        process(20, 10, "Renderer", Group::Background, 9., 200),
+        process(30, 20, "Worker", Group::Background, 1., 300),
+        process(40, 0, "Editor", Group::App, 8., 400),
+        process(50, 0, "Agent", Group::Background, 4., 500),
+        process(60, 0, "System", Group::System, 3., 600),
+    ];
+    table.items[1].image = Some("C:/Apps/Browser/bin/renderer.exe".into());
+    table.group_filter = Some(Group::App);
+    table
+}
+
+fn visible_process_row(table: &Processes, pid: u32, child: bool) -> usize {
+    (0..table.visible.len())
+        .find(|&row| {
+            matches!(table.visible[row], Row::Child(_)) == child
+                && table.process_at(row).is_some_and(|p| p.id.pid == pid)
+        })
+        .expect("fixture process should be visible with the requested row type")
+}
+
+#[test]
+fn application_filter_retains_background_helpers_and_grandchildren() {
+    let mut table = application_table();
+    table.rebuild();
+    assert_eq!(table.visible.len(), 2);
+    let root = visible_process_row(&table, 10, false);
+    assert!(matches!(table.visible[root], Row::Application(_)));
+    assert_eq!(table.process_at(root).unwrap().cpu, Some(12.));
+    assert_eq!(table.process_at(root).unwrap().memory, Some(600));
+
+    table.toggle_application(table.items[0].id);
+    let mut members: Vec<_> = table
+        .visible
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| matches!(row, Row::Child(_)))
+        .map(|(row, _)| table.process_at(row).unwrap().id.pid)
+        .collect();
+    members.sort_unstable();
+    assert_eq!(members, [10, 20, 30]);
+    assert_eq!(table.visible.len(), 5);
+    for pid in [20, 30] {
+        let row = visible_process_row(&table, pid, true);
+        assert_eq!(table.process_at(row).unwrap().group, Group::Background);
+    }
+    assert!(table.process_at(table.visible.len()).is_none());
+}
+
+#[test]
+fn resource_sort_keeps_children_below_their_application_total() {
+    let mut table = application_table();
+    table.sort = (2, ColumnSort::Descending);
+    table.rebuild();
+    table.toggle_application(table.items[0].id);
+    assert!(matches!(table.visible[0], Row::Application(_)));
+    assert_eq!(table.process_at(0).unwrap().cpu, Some(12.));
+    let pids: Vec<_> = (0..table.visible.len())
+        .map(|row| table.process_at(row).unwrap().id.pid)
+        .collect();
+    assert_eq!(pids, [10, 20, 10, 30, 40]);
+    assert!(
+        table.visible[1..4]
+            .iter()
+            .all(|row| matches!(row, Row::Child(_)))
+    );
+
+    table.items[3].cpu = Some(20.);
+    table.rebuild();
+    let pids: Vec<_> = (0..table.visible.len())
+        .map(|row| table.process_at(row).unwrap().id.pid)
+        .collect();
+    assert_eq!(pids, [40, 10, 20, 10, 30]);
+    assert!(
+        table.visible[2..]
+            .iter()
+            .all(|row| matches!(row, Row::Child(_)))
+    );
+}
+
+#[test]
+fn child_search_reveals_matches_without_changing_saved_expansion() {
+    let mut table = application_table();
+    table.rebuild();
+    let root_id = table.items[0].id;
+    for query in ["renderer", "20", "c:/apps/browser/bin"] {
+        table.query = query.into();
+        table.rebuild();
+        assert_eq!(table.visible.len(), 2, "{query}");
+        assert!(matches!(table.visible[0], Row::Application(_)));
+        assert!(matches!(table.visible[1], Row::Child(_)));
+        assert_eq!(table.process_at(0).unwrap().memory, Some(600));
+        assert_eq!(table.process_at(1).unwrap().id.pid, 20);
+        table.select_row(0);
+        let mut selected_pids: Vec<_> = table.selected_ids().iter().map(|id| id.pid).collect();
+        selected_pids.sort_unstable();
+        assert_eq!(selected_pids, [10, 20, 30]);
+        table.select_row(1);
+        assert_eq!(table.selected_ids(), [table.items[1].id]);
+        table.toggle_application(root_id);
+        assert!(!table.applications.expanded.contains(&root_id));
+        assert_eq!(table.visible.len(), 2);
+    }
+    table.query.clear();
+    table.rebuild();
+    assert_eq!(table.visible.len(), 2);
+    assert!(
+        table
+            .visible
+            .iter()
+            .all(|row| !matches!(row, Row::Child(_)))
+    );
+}
+
+#[test]
+fn refresh_distinguishes_application_summary_from_its_representative_child() {
+    let mut table = application_table();
+    table.rebuild();
+    let root_id = table.items[0].id;
+    table.toggle_application(root_id);
+    let child = visible_process_row(&table, 10, true);
+    table.select_row(child);
+    assert_eq!(table.selected_process().unwrap().cpu, Some(2.));
+
+    table.items.reverse();
+    table.rebuild();
+    let selected = table.selected_row().unwrap();
+    assert!(matches!(table.visible[selected], Row::Child(_)));
+    assert_eq!(table.selected_process().unwrap().id, root_id);
+    assert_eq!(table.selected_process().unwrap().cpu, Some(2.));
+    assert!(table.applications.expanded.contains(&root_id));
+
+    let root = visible_process_row(&table, 10, false);
+    table.select_row(root);
+    table.items.rotate_left(2);
+    table.rebuild();
+    assert!(matches!(
+        table.visible[table.selected_row().unwrap()],
+        Row::Application(_)
+    ));
+    assert_eq!(table.selected_process().unwrap().cpu, Some(12.));
+}
+
+#[test]
+fn refreshed_child_selection_returns_to_its_application_when_collapsed() {
+    let mut table = application_table();
+    table.rebuild();
+    let root_id = table.items[0].id;
+    table.toggle_application(root_id);
+    let child = visible_process_row(&table, 20, true);
+    let child_id = table.process_at(child).unwrap().id;
+    table.select_row(child);
+    table.items.rotate_right(2);
+    table.sort = (3, ColumnSort::Descending);
+    table.rebuild();
+    assert_eq!(table.selected_process().unwrap().id, child_id);
+    assert!(matches!(
+        table.visible[table.selected_row().unwrap()],
+        Row::Child(_)
+    ));
+
+    table.toggle_application(root_id);
+    assert_eq!(table.selected_process().unwrap().id, root_id);
+    assert_eq!(table.selected_process().unwrap().memory, Some(600));
+    assert!(matches!(
+        table.visible[table.selected_row().unwrap()],
+        Row::Application(_)
+    ));
+}
+
+#[test]
+fn registered_application_keeps_expansion_and_selection_when_its_representative_exits() {
+    let mut table = application_table();
+    table
+        .items
+        .retain(|process| [10, 20, 40, 50].contains(&process.id.pid));
+    for process in &mut table.items {
+        if process.id.pid == 50 {
+            process.name = "Aardvark".into();
+            process.group = Group::App;
+        } else {
+            process.application = Some("Vendor!Browser".into());
+        }
+    }
+    table.rebuild();
+    let old_id = table.items.iter().find(|p| p.id.pid == 10).unwrap().id;
+    table.toggle_application(old_id);
+    let root = visible_process_row(&table, 10, false);
+    assert_ne!(
+        root, 0,
+        "an unrelated application must sort before this group"
+    );
+    table.select_row(root);
+    table.items.retain(|process| process.id != old_id);
+    table.rebuild();
+
+    let new_id = table.items.iter().find(|p| p.id.pid == 40).unwrap().id;
+    assert_eq!(table.selected_process().unwrap().id, new_id);
+    assert_eq!(table.selected_process().unwrap().cpu, Some(17.));
+    assert!(matches!(
+        table.visible[table.selected_row().unwrap()],
+        Row::Application(_)
+    ));
+    assert!(table.applications.expanded.contains(&new_id));
+    assert!(!table.applications.expanded.contains(&old_id));
+    let mut selected_pids: Vec<_> = table.selected_ids().iter().map(|id| id.pid).collect();
+    selected_pids.sort_unstable();
+    assert_eq!(selected_pids, [20, 40]);
+    assert_eq!(
+        table
+            .visible
+            .iter()
+            .filter(|row| matches!(row, Row::Child(_)))
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn reused_parent_pid_and_other_sessions_do_not_absorb_unrelated_helpers() {
+    for reused_pid in [false, true] {
+        let mut table = application_table();
+        if reused_pid {
+            table.items[0].id.started = 1000;
+        } else {
+            table.items[1].session = Some(2);
+        }
+        table.rebuild();
+        let root = visible_process_row(&table, 10, false);
+        assert!(matches!(table.visible[root], Row::Process(_)));
+        assert_eq!(table.process_at(root).unwrap().memory, Some(100));
+        table.group_filter = None;
+        table.rebuild();
+        assert_eq!(table.visible.len(), 6);
+        assert!(
+            table
+                .visible
+                .iter()
+                .all(|row| matches!(row, Row::Process(_)))
+        );
+    }
+}
+
+#[test]
+fn changing_filter_to_no_matching_rows_clears_selection() {
+    let mut table = application_table();
+    table.query = "renderer".into();
+    table.rebuild();
+    let child = visible_process_row(&table, 20, true);
+    table.select_row(child);
+    assert_eq!(table.selected_process().unwrap().id.pid, 20);
+    table.group_filter = Some(Group::System);
+    table.rebuild();
+    assert!(table.visible.is_empty());
+    assert!(table.selected_row().is_none());
+    assert!(table.selected_process().is_none());
+    assert!(table.selected_ids().is_empty());
 }
 
 #[test]

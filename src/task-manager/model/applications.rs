@@ -23,6 +23,16 @@ impl Applications {
         grouped: bool,
         collapsed: &[bool; 3],
     ) {
+        let expanded_applications: Vec<_> = self
+            .items
+            .iter()
+            .filter(|app| self.expanded.contains(&app.summary.id) && !app.summary.desktop_shell)
+            .filter_map(|app| {
+                registered_id(&app.summary)
+                    .zip(app.summary.session)
+                    .map(|(key, session)| (app.summary.id, key.to_owned(), session))
+            })
+            .collect();
         self.items.clear();
         let mut owners = vec![None; processes.len()];
         let mut identities = HashMap::new();
@@ -108,6 +118,24 @@ impl Applications {
             application
                 .members
                 .sort_unstable_by(|&a, &b| sort.compare(&processes[a], &processes[b]));
+        }
+        // Registered app identities survive a representative exiting. A reused
+        // PID cannot carry its predecessor's expansion into a new process.
+        for (previous, key, session) in expanded_applications {
+            if previous.started == 0
+                || by_pid
+                    .get(&previous.pid)
+                    .is_some_and(|&i| processes[i].id != previous)
+            {
+                continue;
+            }
+            if let Some(&index) = identities.get(&(key.as_str(), session)) {
+                let representative = self.items[index].summary.id;
+                if representative != previous && representative.started != 0 {
+                    self.expanded.remove(&previous);
+                    self.expanded.insert(representative);
+                }
+            }
         }
         self.expanded.retain(|id| {
             self.items.iter().any(|app| app.summary.id == *id)
@@ -197,6 +225,7 @@ fn registered_id(process: &Process) -> Option<&str> {
 }
 
 fn matches(process: &Process, search: &str) -> bool {
+    let lowercase_search = search.to_lowercase();
     search.is_empty()
         || search.parse::<u32>().ok() == Some(process.id.pid)
         || process
@@ -214,11 +243,16 @@ fn matches(process: &Process, search: &str) -> bool {
                 process.label(),
                 process.publisher.as_deref().unwrap_or(""),
                 process.application.as_deref().unwrap_or(""),
+                process.image.as_deref().unwrap_or(""),
             ])
             .any(|text| {
-                text.as_bytes()
-                    .windows(search.len())
-                    .any(|part| part.eq_ignore_ascii_case(search.as_bytes()))
+                if text.is_ascii() && search.is_ascii() {
+                    text.as_bytes()
+                        .windows(search.len())
+                        .any(|part| part.eq_ignore_ascii_case(search.as_bytes()))
+                } else {
+                    text.to_lowercase().contains(&lowercase_search)
+                }
             })
 }
 

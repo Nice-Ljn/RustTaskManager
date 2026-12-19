@@ -21,6 +21,7 @@ impl Drop for Window {
     }
 }
 
+#[track_caller]
 pub(super) fn wait_for(timeout: Duration, mut ready: impl FnMut() -> bool) {
     let deadline = Instant::now() + timeout;
     let mut message = MSG::default();

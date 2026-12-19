@@ -101,6 +101,18 @@ impl Catalog {
     }
 
     pub(super) fn apply(&self, rows: &mut HashMap<String, Usage>) {
+        self.map_recorded(rows);
+        for package in self.families.values() {
+            rows.entry(package.key.clone()).or_insert_with(|| {
+                let mut usage = Usage::new(&package.name);
+                usage.kind = package.kind;
+                usage.local = true;
+                usage
+            });
+        }
+    }
+
+    pub(super) fn map_recorded(&self, rows: &mut HashMap<String, Usage>) {
         for (mut key, mut usage) in std::mem::take(rows) {
             if usage.kind == SystemAppKind::Packaged {
                 let identity = key.split(['!', ' ']).next().unwrap_or(&key);
@@ -124,24 +136,16 @@ impl Catalog {
                 }
             }
         }
-        for package in self.families.values() {
-            rows.entry(package.key.clone()).or_insert_with(|| {
-                let mut usage = Usage::new(&package.name);
-                usage.kind = package.kind;
-                usage.local = true;
-                usage
-            });
-        }
     }
 }
 
-fn property(name: PCWSTR) -> Result<PROPERTYKEY> {
+pub(super) fn property(name: PCWSTR) -> Result<PROPERTYKEY> {
     let mut key = PROPERTYKEY::default();
     unsafe { PSGetPropertyKeyFromName(name, &mut key)? };
     Ok(key)
 }
 
-fn shell_string(value: Result<PWSTR>) -> Option<String> {
+pub(super) fn shell_string(value: Result<PWSTR>) -> Option<String> {
     let value = value.ok()?;
     let text = unsafe { crate::win::owned_wide(value.0) };
     unsafe { windows_sys::Win32::System::Com::CoTaskMemFree(value.0.cast()) };

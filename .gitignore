@@ -28,6 +28,7 @@
 !/docs/
 /docs/*
 !/docs/task-manager.md
+!/docs/task-manager-direct2d-plan.md
 
 # Build products, diagnostics, browser sessions, and Python caches.
 .venv/

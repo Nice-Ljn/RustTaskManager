@@ -10,6 +10,93 @@ pub(super) fn index(d: &Device) -> usize {
     }
 }
 impl Monitor {
+    fn application_details(
+        &self,
+        process: &Process,
+        members: Vec<&Process>,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let theme = cx.theme();
+        let count = members.len();
+        div()
+            .v_flex()
+            .w(px(352.))
+            .h_full()
+            .flex_shrink_0()
+            .min_h_0()
+            .bg(theme.background)
+            .border_l_1()
+            .border_color(theme.border)
+            .overflow_hidden()
+            .child(
+                div()
+                    .v_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .overflow_y_scrollbar()
+                    .child(
+                        div()
+                            .v_flex()
+                            .p_3()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .h_flex()
+                                    .gap_2()
+                                    .items_start()
+                                    .child(process_badge(process))
+                                    .child(
+                                        div()
+                                            .v_flex()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .gap_1()
+                                            .child(div().text_lg().font_semibold().child(clipped(
+                                                "application-title",
+                                                process.label().to_owned(),
+                                            )))
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(theme.muted_foreground)
+                                                    .child(format!("{count} 个进程")),
+                                            ),
+                                    )
+                                    .child(
+                                        Button::new("close-details")
+                                            .ghost()
+                                            .small()
+                                            .icon(IconName::Close)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.ui.hide_details = true;
+                                                this.sync_sampling(cx);
+                                                cx.notify();
+                                            })),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .h_flex()
+                                    .gap_2()
+                                    .child(self.detail_plot(0, "CPU", percentage(process.cpu), cx))
+                                    .child(self.detail_plot(
+                                        1,
+                                        "内存",
+                                        bytes(process.memory, false),
+                                        cx,
+                                    )),
+                            )
+                            .children(
+                                group_facts::sections(process, &members)
+                                    .into_iter()
+                                    .map(|(title, rows)| detail_section(title, rows, cx)),
+                            ),
+                    ),
+            )
+            .child(self.process_actions(process.id, members.iter().map(|p| p.id).collect(), cx))
+    }
+
     pub(super) fn reading(&self, i: usize) -> String {
         match i {
             1 => format!(
@@ -52,9 +139,7 @@ impl Monitor {
     }
     pub(super) fn home(&self, cx: &Context<Self>) -> gpui::AnyElement {
         let table = self.table.read(cx).delegate();
-        let selected = table
-            .selected_id
-            .and_then(|id| table.items.iter().find(|p| p.id == id));
+        let selected = table.selected_process();
         let t = cx.theme();
         div()
             .v_flex()
@@ -183,13 +268,20 @@ impl Monitor {
                             ),
                     )
                     .when(!self.ui.hide_details, |d| {
-                        d.child(self.details(selected, cx))
+                        if table.selected_application() {
+                            d.child(self.application_details(
+                                selected.expect("selected application has a summary"),
+                                table.selected_members(),
+                                cx,
+                            ))
+                        } else {
+                            d.child(self.details(selected, cx))
+                        }
                     }),
             )
             .into_any_element()
     }
     fn group_filters(&self, active: Option<Group>, cx: &Context<Self>) -> Vec<gpui::AnyElement> {
-        let t = cx.theme();
         [
             (None, "全部"),
             (Some(Group::App), "应用"),
@@ -199,24 +291,10 @@ impl Monitor {
         .into_iter()
         .enumerate()
         .map(|(i, (group, name))| {
-            div()
-                .id(("filter", i))
-                .h_flex()
-                .h(px(28.))
-                .px_3()
-                .rounded_md()
-                .cursor_pointer()
-                .hover(|d| d.bg(t.muted))
-                .when(active == group, |d| {
-                    d.bg(Hsla::from(rgb(0x0078d4)).opacity(0.13))
-                        .text_color(if t.is_dark() {
-                            rgb(0x62bcff)
-                        } else {
-                            rgb(0x006aba)
-                        })
-                        .font_medium()
-                })
-                .child(name)
+            Button::new(("filter", i))
+                .small()
+                .label(name)
+                .when(active == group, |b| b.primary())
                 .on_click(cx.listener(move |this, _, _, cx| this.set_group(group, cx)))
                 .into_any_element()
         })

@@ -3,16 +3,39 @@ use crate::panels::PanelData;
 
 impl Monitor {
     pub(super) fn switch_page(&mut self, page: Page, cx: &mut Context<Self>) {
-        self.page = page;
-        if matches!(page, Page::Startup | Page::History) && self.page_data.is_none() {
-            self.page_data =
-                crate::ui::page_data::PageData::start(null_mut(), self.preferences).ok();
+        if self.page != page {
+            self.panel = PanelData::None;
+            if self.page == Page::History {
+                self.trends.release();
+            }
+            if self.page == Page::Startup
+                && let Some(data) = &self.page_data
+            {
+                data.release_startup();
+            }
         }
-        self.sampler.select_page(if page == Page::Processes {
-            Page::Details
-        } else {
-            page
-        });
+        // Connections and the main process list share Page::Processes.
+        if self.ui.tab != 4 {
+            self.connections.release();
+            if !page.uses_table() {
+                self.page_table.update(cx, |table, cx| {
+                    table.delegate_mut().release();
+                    table.clear_selection(cx);
+                    cx.notify();
+                });
+            }
+        }
+        self.page = page;
+        if page == Page::History {
+            self.ensure_history(cx);
+        }
+        if (page == Page::Startup || (page == Page::History && self.preferences.local_history))
+            && self.page_data.is_none()
+        {
+            self.page_data = crate::ui::page_data::PageData::on_demand(null_mut()).ok();
+        }
+        self.sync_sampling(cx);
+        self.refresh_connections(cx);
         self.update_page_rows(cx);
         self.sampler.refresh();
         cx.notify();
@@ -24,26 +47,7 @@ impl Monitor {
         }
         let query = self.search.read(cx).value().trim().to_lowercase();
         let rows: Vec<Vec<String>> = match (&self.page, &self.panel) {
-            (Page::Processes, _) => self
-                .table
-                .read(cx)
-                .delegate()
-                .items
-                .iter()
-                .filter(|p| p.network.unwrap_or_default() > 0)
-                .map(|p| {
-                    vec![
-                        p.label().into(),
-                        p.id.pid.to_string(),
-                        "—".into(),
-                        "—".into(),
-                        "—".into(),
-                        "—".into(),
-                        "—".into(),
-                        bytes(p.network, true),
-                    ]
-                })
-                .collect(),
+            (Page::Processes, _) => self.connections.rows(),
             (Page::Details, _) => self
                 .table
                 .read(cx)
@@ -87,47 +91,7 @@ impl Monitor {
                     ]
                 })
                 .collect(),
-            (Page::Startup, PanelData::Startup(entries)) => entries
-                .iter()
-                .map(|entry| {
-                    vec![
-                        entry.name.to_string(),
-                        entry.publisher.as_deref().unwrap_or("—").into(),
-                        entry.status.title().into(),
-                        entry.impact_level().map_or_else(
-                            || "未测量".into(),
-                            |level| {
-                                match level {
-                                    0 => "无",
-                                    1 => "低",
-                                    2 => "中",
-                                    _ => "高",
-                                }
-                                .into()
-                            },
-                        ),
-                        entry.source().into(),
-                        entry.command.to_string(),
-                    ]
-                })
-                .collect(),
-            (Page::History, PanelData::History(summary)) => summary
-                .entries
-                .iter()
-                .map(|entry| {
-                    vec![
-                        entry.name.to_string(),
-                        if entry.cpu_available {
-                            format!("{:.1} 秒", entry.cpu as f64 / 10_000_000.)
-                        } else {
-                            "—".into()
-                        },
-                        bytes(entry.network(), false),
-                        bytes(entry.received, false),
-                        bytes(entry.sent, false),
-                    ]
-                })
-                .collect(),
+            (Page::Startup, PanelData::Startup(entries)) => startup::rows(entries),
             (Page::Users, PanelData::Users(users)) => users
                 .iter()
                 .map(|user| {
@@ -151,18 +115,40 @@ impl Monitor {
                 query.is_empty()
                     || row
                         .iter()
+                        .take(if self.page == Page::Startup {
+                            6
+                        } else {
+                            row.len()
+                        })
                         .any(|value| value.to_lowercase().contains(&query))
             })
             .collect();
+        let monitor = cx.weak_entity();
         self.page_table.update(cx, |table, cx| {
             let changed = table.delegate().page != self.page;
             let delegate = table.delegate_mut();
             if delegate.page != self.page {
                 *delegate = PageRows::new(self.page);
             }
+            if let (Page::Startup, PanelData::Startup(entries)) = (self.page, &self.panel) {
+                delegate.startup = self.startup.controls(entries, monitor.clone());
+            }
+            if self.page == Page::History {
+                delegate.history = history::Groups::new(
+                    self.history_panel(),
+                    self.ui.history,
+                    &query,
+                    &delegate.history,
+                );
+                delegate.history.processes = Some(self.table.clone());
+            }
+            if !changed && self.ui.tab == 4 && delegate.rows == rows && delegate.sort.is_none() {
+                return;
+            }
             delegate.rows = rows;
             delegate.sort_rows();
             if changed {
+                table.clear_selection(cx);
                 table.refresh(cx);
                 table.scroll_to_row(0, cx);
                 table.scroll_to_col(0, cx);
@@ -171,15 +157,21 @@ impl Monitor {
         });
     }
 
-    pub(super) fn render_page(&self, height: f32, cx: &Context<Self>) -> gpui::AnyElement {
+    pub(super) fn render_page(&self, _height: f32, cx: &Context<Self>) -> gpui::AnyElement {
         let t = cx.theme();
         let count = self.page_table.read(cx).delegate().rows.len();
-        let i = self.ui.history;
-        let message = match &self.panel {
+
+        let message = match self.history_panel() {
             PanelData::Unavailable(page, code) if *page == self.page => {
                 format!("无法读取数据 · Windows 错误 {code}")
             }
-            _ if self.ui.tab == 4 => "当前仅提供按进程统计的网络流量，未采集连接端点".into(),
+            _ if self.ui.tab == 4 => self.connections.message(count),
+            PanelData::Startup(_) if self.page == Page::Startup => self
+                .startup
+                .message
+                .clone()
+                .unwrap_or_else(|| format!("启动应用   {count} 项")),
+            PanelData::History(h) if self.page == Page::History => self.history_caption(h),
             PanelData::None if self.page != Page::Details => "正在读取数据…".into(),
             _ => format!("{}   {} 项", self.page.title(), count),
         };
@@ -188,38 +180,8 @@ impl Monitor {
             .size_full()
             .gap_2()
             .when(self.page == Page::History, |d| {
-                d.child(div().h_flex().gap_2().children((0..5).map(|j| {
-                    Button::new(("history", j))
-                        .small()
-                        .ghost()
-                        .label(format!("{}  {}", LABELS[j], self.reading(j)))
-                        .when(i == j, |b| b.outline())
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.ui.history = j;
-                            cx.notify();
-                        }))
-                })))
-                .child(
-                    card(cx)
-                        .h(px(height * 0.5))
-                        .flex_shrink_0()
-                        .v_flex()
-                        .p_4()
-                        .gap_2()
-                        .child(format!("●  {}    {}", LABELS[i], self.reading(i)))
-                        .child(
-                            div()
-                                .flex_1()
-                                .child(self.plot(format!("total{i}"), i, true, 300.)),
-                        )
-                        .child(
-                            div()
-                                .h_flex()
-                                .justify_between()
-                                .child("5 分钟")
-                                .child("现在"),
-                        ),
-                )
+                d.child(self.history_dates(cx))
+                    .child(self.history_header(cx))
             })
             .child(
                 card(cx)
@@ -232,7 +194,7 @@ impl Monitor {
                                 .h_flex()
                                 .justify_between()
                                 .p_2()
-                                .child("应用历史记录")
+                                .child(self.history_filters(cx))
                                 .child(
                                     div()
                                         .w(px(250.))
@@ -264,24 +226,28 @@ impl Monitor {
 
 pub(super) struct PageRows {
     page: Page,
+    startup: startup::Controls,
+    pub(super) history: history::Groups,
     columns: Vec<Column>,
     rows: Vec<Vec<String>>,
     sort: Option<(usize, ColumnSort)>,
 }
 
 impl PageRows {
+    fn release(&mut self) {
+        self.rows = Vec::new();
+        self.history = Default::default();
+        self.startup = Default::default();
+    }
+
+    pub(super) fn history_key(&self, row: usize) -> Option<&str> {
+        let line = self.rows.get(row)?;
+        (self.page == Page::History && line.len() == 10 && !line[9].is_empty())
+            .then(|| line[9].as_str())
+    }
     pub(super) fn new(page: Page) -> Self {
         let headers: &[(&str, f32)] = match page {
-            Page::Processes => &[
-                ("进程", 300.),
-                ("PID", 90.),
-                ("协议", 110.),
-                ("本地地址", 170.),
-                ("本地端口", 120.),
-                ("远程地址", 180.),
-                ("远程端口", 120.),
-                ("网络", 140.),
-            ],
+            Page::Processes => connections::HEADERS,
             Page::Details => &[
                 ("映像名称", 240.),
                 ("PID", 90.),
@@ -309,11 +275,16 @@ impl PageRows {
                 ("命令行", 440.),
             ],
             Page::History => &[
-                ("名称", 320.),
+                ("应用 / 点击行查看用量图", 320.),
                 ("CPU 时间", 160.),
                 ("网络", 160.),
                 ("接收", 160.),
                 ("发送", 160.),
+                ("按流量计费", 140.),
+                ("非计费流量", 140.),
+                ("通知流量", 140.),
+                ("分类", 140.),
+                ("应用标识 / 路径", 360.),
             ],
             Page::Users => &[
                 ("用户", 280.),
@@ -329,21 +300,32 @@ impl PageRows {
         };
         Self {
             page,
+            startup: Default::default(),
+            history: Default::default(),
             rows: Vec::new(),
-            sort: None,
+            sort: (page == Page::History).then_some((1, ColumnSort::Descending)),
             columns: headers
                 .iter()
                 .enumerate()
                 .map(|(index, (title, width))| {
-                    Column::new(format!("col-{index}"), *title)
+                    let col = Column::new(format!("col-{index}"), *title)
                         .width(px(*width))
-                        .sortable()
+                        .sortable();
+                    if page == Page::History && index == 1 {
+                        col.sort(ColumnSort::Descending)
+                    } else {
+                        col
+                    }
                 })
                 .collect(),
         }
     }
 
-    fn sort_rows(&mut self) {
+    pub(super) fn sort_rows(&mut self) {
+        if self.page == Page::History {
+            self.rows = self.history.rows(self.sort);
+            return;
+        }
         if let Some((column, direction)) = self.sort {
             self.rows.sort_by(|left, right| {
                 let order = left.get(column).cmp(&right.get(column));
@@ -383,11 +365,29 @@ impl TableDelegate for PageRows {
         row: usize,
         column: usize,
         _: &mut Window,
-        _: &mut Context<TableState<Self>>,
+        cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
+        if self.page == Page::Startup && column == 2 {
+            return self
+                .startup
+                .cell(&self.rows[row], row, cx)
+                .into_any_element();
+        }
+        if self.page == Page::History && column == 0 {
+            return self
+                .history
+                .cell(&self.rows[row], row, cx)
+                .into_any_element();
+        }
+        if self.page == Page::History && (1..=7).contains(&column) {
+            return self
+                .history
+                .bar(row, &self.rows[row], column, cx)
+                .into_any_element();
+        }
         let value = &self.rows[row][column];
         let running = value == text("正在运行");
-        let enabled = value == text("已启用");
+
         div()
             .w_full()
             .h_flex()
@@ -399,23 +399,37 @@ impl TableDelegate for PageRows {
                     0x9296a4
                 })))
             })
-            .when(self.page == Page::Startup && column == 2, |d| {
-                d.child(
-                    div()
-                        .w(px(30.))
-                        .h(px(16.))
-                        .px(px(2.))
-                        .rounded_full()
-                        .h_flex()
-                        .when(enabled, |d| d.justify_end())
-                        .bg(rgb(if enabled { 0x0078d4 } else { 0x9095a5 }))
-                        .child(div().size(px(12.)).rounded_full().bg(rgb(0xffffff))),
-                )
-            })
             .when(column > 0 && column != 2, |d| d.text_color(rgb(0x848999)))
             .child(clipped(
                 ("data-cell", row * 16 + column),
                 self.rows[row][column].clone(),
             ))
+            .into_any_element()
     }
+}
+#[cfg(test)]
+#[test]
+fn hidden_history_table_cannot_rebuild_rows_from_stale_groups() {
+    let mut page = PageRows::new(Page::History);
+    page.history = history::Groups::sample();
+    page.sort_rows();
+    assert_eq!(page.history_key(1), Some("sample.exe"));
+    page.release();
+    assert!(page.rows.is_empty());
+    page.sort_rows();
+    assert!(page.rows.is_empty());
+}
+
+#[cfg(test)]
+#[test]
+fn only_application_rows_select_usage() {
+    let mut page = PageRows::new(Page::History);
+    let mut app = vec![String::new(); 10];
+    app[9] = "sample.exe".into();
+    page.rows = vec![vec![String::new(); 11], app];
+    assert_eq!(page.history_key(0), None);
+    assert_eq!(page.history_key(1), Some("sample.exe"));
+    assert_eq!(page.history_key(2), None);
+    page.page = Page::Startup;
+    assert_eq!(page.history_key(1), None);
 }

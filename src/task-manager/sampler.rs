@@ -101,6 +101,7 @@ struct Exchange {
 
 #[derive(Default)]
 struct Control {
+    targets: Arc<[ProcessId]>,
     rate: Rate,
     page: Page,
     all_history: bool,
@@ -172,8 +173,14 @@ impl Sampler {
     }
 
     pub fn select_page(&self, page: Page) {
+        self.select_targets(page, Vec::new());
+    }
+
+    pub fn select_targets(&self, page: Page, targets: Vec<ProcessId>) {
         let mut control = self.shared.control.lock().unwrap();
-        if control.page != page {
+        if control.page != page || control.targets.as_ref() != targets {
+            control.refresh |= !targets.is_empty() || !control.targets.is_empty();
+            control.targets = targets.into();
             control.page = page;
             control.refresh |= page.uses_table();
             self.shared.wake.notify_one();
@@ -262,9 +269,10 @@ fn work(shared: &Shared, window: HWND) {
         }
         let rate = control.rate;
         let page = control.page;
+        let targets = control.targets.clone();
         let all_history = control.all_history;
         collector.full_account_name = control.full_account_name;
-        let local_history = control.local_history && !window.is_null();
+        let local_history = control.local_history && (!window.is_null() || page == Page::History);
         let history_revision = control.local_history_revision;
         let clear_history = std::mem::take(&mut control.clear_history);
         control.refresh = false;
@@ -278,6 +286,7 @@ fn work(shared: &Shared, window: HWND) {
             &mut snapshot,
             rate,
             page,
+            &targets,
             all_history,
             clear_history || history_handoff,
         );
@@ -369,7 +378,8 @@ struct Collector {
 }
 
 #[derive(Clone, Copy)]
-struct ProcessSample {
+struct ProcessSample<'a> {
+    targets: &'a [ProcessId],
     shell_pid: u32,
     cpu_delta: Option<u64>,
     io_elapsed: Option<Duration>,
@@ -419,6 +429,7 @@ impl Collector {
         snapshot: &mut Snapshot,
         rate: Rate,
         page: Page,
+        targets: &[ProcessId],
         all_history: bool,
         skip_history: bool,
     ) {
@@ -528,11 +539,13 @@ impl Collector {
         };
         snapshot.network_via_process_counters = network_query.is_some();
         let sample = ProcessSample {
+            targets,
             shell_pid: crate::actions::desktop_shell_pid(),
             cpu_delta: total_cpu_delta,
             io_elapsed,
             disk_snapshot: process_snapshot,
-            enterprise_protected: page == Page::Details && enterprise::protection_enabled(),
+            enterprise_protected: (page == Page::Details || !targets.is_empty())
+                && enterprise::protection_enabled(),
             network: network_query,
             page,
             all_history,
@@ -599,7 +612,7 @@ impl Collector {
     fn processes(
         &mut self,
         rows: &mut Vec<Process>,
-        sample: ProcessSample,
+        sample: ProcessSample<'_>,
     ) -> io::Result<Option<f64>> {
         self.host_names.refresh();
         let snapshot = owned(unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) })?;
@@ -663,14 +676,15 @@ impl Collector {
     fn process(
         &mut self,
         entry: &PROCESSENTRY32W,
-        sample: ProcessSample,
+        sample: ProcessSample<'_>,
     ) -> (Process, Option<u64>) {
         let pid = entry.th32ProcessID;
-        let access = if sample.page == Page::Details {
-            PROCESS_QUERY_INFORMATION
-        } else {
-            PROCESS_QUERY_LIMITED_INFORMATION
-        };
+        let access =
+            if sample.page == Page::Details || sample.targets.iter().any(|id| id.pid == pid) {
+                PROCESS_QUERY_INFORMATION
+            } else {
+                PROCESS_QUERY_LIMITED_INFORMATION
+            };
         let handle = owned(unsafe { OpenProcess(access, 0, pid) })
             .or_else(|_| owned(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) }))
             .ok();
@@ -871,12 +885,13 @@ impl Collector {
             })
         };
         let gpu = self.samples.gpu_utilization.get(&pid);
-        let working_sets = if sample.page == Page::Details {
+        let detailed = needs_details(sample.page, sample.targets, id);
+        let working_sets = if matches!(sample.page, Page::Details | Page::Processes) {
             self.disk_query.as_ref().and_then(|q| q.working_sets(id))
         } else {
             None
         };
-        let mut details = if sample.page == Page::Details {
+        let mut details = if detailed {
             handle
                 .as_ref()
                 .map(|handle| {
@@ -932,15 +947,11 @@ impl Collector {
                 })
                 .unwrap_or_default()
         } else {
-            // Detail baselines are only useful while the Details page is
-            // active. Releasing them here avoids retaining command lines,
-            // image paths and per-process metadata for every process after
-            // the user leaves that page.
             known.detail_info = None;
             known.detail_owner = None;
             details::Metrics::default()
         };
-        if sample.page == Page::Details {
+        if detailed {
             details.extended.enterprise = enterprise::context(pid, sample.enterprise_protected);
             details.extended.job_id = self.disk_query.as_ref().and_then(|q| q.job_id(id));
             details.extended.cycle_percent = self
@@ -962,7 +973,7 @@ impl Collector {
             .disk_query
             .as_ref()
             .and_then(|query| query.suspended(id));
-        let memory = if sample.page == Page::Details
+        let memory = if matches!(sample.page, Page::Details | Page::Processes)
             && suspended == Some(true)
             && handle
                 .as_ref()
@@ -1046,6 +1057,14 @@ impl Collector {
         )
     }
 }
+
+fn needs_details(page: Page, targets: &[ProcessId], id: ProcessId) -> bool {
+    page == Page::Details || (page == Page::Processes && targets.contains(&id))
+}
+
+#[cfg(test)]
+#[path = "../../tests/task-manager/sampling_scope.rs"]
+mod sampling_scope;
 
 fn record_transfer_rate(
     previous: &mut Option<(TransferCounters, Instant)>,

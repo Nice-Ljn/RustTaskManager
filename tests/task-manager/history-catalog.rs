@@ -2,6 +2,20 @@ use super::*;
 use crate::panels::system_history::{CostBytes, Field};
 
 #[test]
+fn timeline_resolves_installed_package_names_only_for_recorded_apps() {
+    let mut catalog = Catalog::default();
+    catalog.register("family!app", "full", "Example");
+    catalog.register("unused!app", "other", "Other");
+    let mut rows = HashMap::new();
+    catalog.map_recorded(&mut rows);
+    assert!(rows.is_empty());
+    rows.insert("family!app".into(), Usage::from_record("family!app", 2));
+    catalog.map_recorded(&mut rows);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(&*rows["full"].name, "Example");
+}
+
+#[test]
 fn installed_names_arrive_with_unknown_usage_until_srum_returns() {
     let mut catalog = Catalog::default();
     let package = "Example.App_2.0.0.0_x64__8wekyb3d8bbwe";

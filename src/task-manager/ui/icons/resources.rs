@@ -142,7 +142,7 @@ fn worker(window: HWND) -> Option<ResourceWorker> {
     })
 }
 
-fn load_source(source: &Source, dpi: u32) -> Option<Arc<Icon>> {
+pub(super) fn load_source(source: &Source, dpi: u32) -> Option<Arc<Icon>> {
     let size = scale(ICON_DIP, dpi);
     match source {
         Source::Identity(identity) => match shell_identity(identity) {

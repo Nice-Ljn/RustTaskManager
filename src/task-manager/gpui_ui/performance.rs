@@ -3,12 +3,23 @@ use crate::model::Device;
 use device_groups::grouped;
 use gpui_component::button::ButtonCustomVariant;
 mod charts;
+mod composition;
+mod hardware;
 mod layout;
 
 const TOOLBAR: f32 = 50.;
 const GROUP_LABEL: f32 = 34.;
 const GAP: f32 = 10.;
 
+fn rail_width(width: f32) -> f32 {
+    (width * 0.18).clamp(218., 260.)
+}
+fn sidebar_width(width: f32) -> f32 {
+    (width * 0.21).clamp(228., 304.)
+}
+fn graph_width(width: f32) -> f32 {
+    width - rail_width(width) - sidebar_width(width) - 48.
+}
 fn mode_button(label: &'static str, selected: bool, cx: &App) -> Button {
     let button = Button::new(label).small().label(label);
     if !selected {
@@ -320,7 +331,7 @@ impl Monitor {
         let t = cx.theme();
         let row_h = ((height - 68.) / self.devices.len() as f32).clamp(62., 80.);
         card(cx)
-            .w(px((width * 0.18).clamp(218., 260.)))
+            .w(px(rail_width(width)))
             .h_full()
             .flex_shrink_0()
             .p_2()
@@ -495,9 +506,16 @@ impl Monitor {
                             .flex_1()
                             .min_w_0()
                             .child(div().v_flex().size_full().overflow_y_scrollbar().children(
-                                self.device_charts(device, expanded, height - TOOLBAR, width, cx),
+                                self.device_charts(
+                                    device,
+                                    expanded,
+                                    height - TOOLBAR,
+                                    graph_width(width),
+                                    cx,
+                                ),
                             )),
-                    ),
+                    )
+                    .child(self.hardware_sidebar(device, width, cx)),
             )
             .into_any_element()
     }

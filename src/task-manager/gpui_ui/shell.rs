@@ -13,6 +13,8 @@ pub(super) struct Layout {
     pub expanded: bool,
     pub flat_grid: bool,
     pub history: usize,
+    pub cpu_topology: Option<crate::model::CpuTopology>,
+    pub cpu_base_mhz: Option<u32>,
     pub section: usize,
     pub threads: usize,
     pub handles: u32,
@@ -31,6 +33,8 @@ impl Layout {
     }
 
     pub fn capture(&mut self, s: &Snapshot) {
+        self.cpu_topology = s.cpu_topology;
+        self.cpu_base_mhz = s.cpu_base_mhz;
         if self
             .device
             .as_ref()
@@ -105,7 +109,8 @@ impl Monitor {
                 match i {
                     2 => "搜索服务名称、描述或 PID",
                     3 => "搜索名称、发布者或命令",
-                    4 => "搜索进程名称或 PID",
+                    4 => "搜索进程、PID、协议、地址或端口",
+                    5 => "搜索应用名称或标识",
                     9 => "搜索用户",
                     _ => "搜索名称、PID、路径或服务",
                 },
@@ -210,6 +215,7 @@ impl Monitor {
                                 .tooltip("进程详情")
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.ui.hide_details = !this.ui.hide_details;
+                                    this.sync_sampling(cx);
                                     cx.notify();
                                 })),
                         )

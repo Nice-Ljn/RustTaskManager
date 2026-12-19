@@ -1,5 +1,11 @@
 # Rust 任务管理器
 
+[Direct2D 进程首页对照实验方案](docs/task-manager-direct2d-plan.md)（待验证，当前版本使用 GPUI）
+
+GPUI 窗口中的启动开关会写入 Windows 并重新读取状态，受限项只显示状态。连接页列出 TCP 和 UDP 端点，包括暂时没有流量的连接。速率按进程统计，同一 PID 的多行不能相加。
+
+历史页按 Windows 应用包、桌面程序、系统目录和其他记录分类，组内默认按 CPU 时间降序。桌面程序优先使用快捷方式或文件资源中的中文名称，仍可搜索原文件名。历史列表按程序路径或应用标识加载图标。Windows 系统历史默认显示今天，高亮当前统计周期，可选近 7、30、60 天或自定义日期。每根柱上直接显示用量。CPU 时间是按处理器用量折算的累计值，与程序打开时长不同。单日按小时、多日按天绘图，超过 60 天时合并相邻日期。点击应用行的任意列可查看单个应用的 CPU 时间、总流量、接收、发送、按流量计费、非计费和通知流量。可查时长取决于 Windows 保留的记录。本地历史仅累计采样期间的用量。性能页右栏显示硬件信息，可查看实时内存、内存组合图和 GPU 各引擎。
+
 面向 Windows 11 的原生任务管理器，使用 Rust 和 Win32 实现。提供进程、性能、应用历史记录、启动应用、用户、详细信息、服务和设置八个页面。完整功能、权限说明及验证范围见 [使用说明](docs/task-manager.md)。
 
 应用采用后台采样和 Win32 虚拟列表。高、正常、低刷新档分别每 0.5、1、4 秒采样，性能图显示最近 30 秒、60 秒或 4 分钟，也可暂停刷新。搜索词可跨页面保留，按住 Ctrl 可暂时固定进程列表，方便选中正在变动的行。
@@ -57,7 +63,15 @@ cargo build --release --locked
 
 程序默认使用普通权限，受限操作按需请求 Windows UAC 授权。
 
-从工具栏的选项菜单可打开「进程监视 (GPUI)」，也可运行 `./target/release/rust-task-manager.exe --gpui` 直接启动。进程页顶部显示 CPU、内存、磁盘、网络和 GPU 曲线。可在「全部」「应用」「后台进程」「系统进程」之间切换，按名称、PID 或程序路径搜索，按列排序和调整列宽。
+程序默认启动 GPUI 界面。进程页顶部显示 CPU、内存、磁盘、网络和 GPU 曲线。可在「全部」「应用」「后台进程」「系统进程」之间切换，按名称、PID 或程序路径搜索，按列排序和调整列宽。
+
+多进程应用显示进程总数和资源汇总，点击名称前的箭头可展开或收起成员，包括后台辅助进程和孙进程。在「应用」筛选下也能查看这些成员；搜索会自动显示匹配的子进程，清除搜索后恢复原来的展开状态。刷新和排序会保留展开状态及所选进程。选中汇总行时侧栏显示应用合计，「结束应用」作用于该组的所有进程；选中成员时显示该进程的详情与操作。
+
+关闭右侧详情后，再次点击同一进程、其他进程、应用组或子进程会重新显示详情。自动刷新、排序和筛选同步选择时保持详情的关闭状态。
+
+应用组侧栏列出资源汇总、成员 PID 与用量、状态统计、当前成员累计用量和代表进程信息。GPU 和 NPU 显示成员最高使用率。缺少成员读数时，对应合计显示「—」。
+
+单进程侧栏分为概览、性能、内存、网络、线程、模块和安全。网络端点、线程、模块和文件检查在打开标签时读取，点击「刷新快照」可重新查询。TCP、UDP 按 IPv4 和 IPv6 分别列出总数及最多 64 项。安全页仅离线验证本地文件的嵌入签名，不检查目录签名或证书吊销状态。将指针悬停在截断的值上可查看全文。
 
 在 GPUI 窗口点击「性能」打开无侧栏的「全部设备」，可在「主次布局」和「平铺」之间切换。点击设备卡片或进程页顶部资源图打开对应详情，左侧出现设备列表。点击「展开查看」可放大逻辑处理器、引擎或读写、收发曲线。点击「全部设备」或顶部「性能」返回总览。部分指标取决于硬件和驱动提供的数据。
 
@@ -142,10 +156,11 @@ cargo install cargo-llvm-cov --locked
 cargo llvm-cov --locked --summary-only
 ```
 
-交互探测脚本只使用 Python 标准库，可用 Python 3.11+ 运行；需要先完成 Release 构建：
+交互探测脚本使用 Python 3.11+，需要先完成 Release 构建。GPUI 详情检查还需要安装 Pillow（`python -m pip install Pillow`），并在桌面上运行至少一个多进程应用。
 
 ```powershell
 python tests/task-manager/probe.py --seconds 60
+python tests/task-manager/probe_gpui_details.py --report output/task-manager/verification/gpui-details.json
 python tests/task-manager/probe.py --page-latency history --report output/task-manager/verification/history-first.json
 python tests/task-manager/probe.py --page-latency startup --report output/task-manager/verification/startup-first.json
 python tests/task-manager/probe_authorization.py

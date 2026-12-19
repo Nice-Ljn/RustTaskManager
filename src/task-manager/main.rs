@@ -33,12 +33,6 @@ mod win;
 
 #[cfg(windows)]
 fn main() {
-    if std::env::args_os().skip(1).eq(["--gpui"]) {
-        if let Err(error) = gpui_ui::run() {
-            win::message(std::ptr::null_mut(), &error.to_string(), true);
-        }
-        return;
-    }
     if let Some(code) =
         actions::verification::check_mode(&std::env::args_os().skip(1).collect::<Vec<_>>())
     {
@@ -64,7 +58,7 @@ fn main() {
     {
         std::process::exit(code);
     }
-    if let Err(error) = ui::run() {
+    if let Err(error) = gpui_ui::run() {
         win::message(std::ptr::null_mut(), &error.to_string(), true);
     }
 }

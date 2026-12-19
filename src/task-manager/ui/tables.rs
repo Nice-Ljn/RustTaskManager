@@ -977,14 +977,14 @@ pub(super) fn status(app: &App) -> String {
     }
 }
 
-fn local_date(seconds: u64) -> String {
+pub(crate) fn local_date(seconds: u64) -> String {
     let ticks = seconds
         .saturating_add(11_644_473_600)
         .saturating_mul(10_000_000);
     local_filetime(ticks).unwrap_or_else(|| crate::i18n::text("首次采集").into())
 }
 
-fn local_filetime(ticks: u64) -> Option<String> {
+pub(crate) fn local_filetime(ticks: u64) -> Option<String> {
     let utc = FILETIME {
         dwLowDateTime: ticks as u32,
         dwHighDateTime: (ticks >> 32) as u32,

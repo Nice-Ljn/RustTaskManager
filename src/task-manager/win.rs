@@ -1,4 +1,5 @@
 mod version;
+pub(crate) use version::chinese_name;
 pub use version::version_string;
 
 use std::ffi::c_void;

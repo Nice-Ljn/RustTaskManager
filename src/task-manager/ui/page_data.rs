@@ -141,6 +141,13 @@ pub(crate) struct PageData {
 
 impl PageData {
     pub(crate) fn start(window: HWND, prefs: Preferences) -> io::Result<Self> {
+        let data = Self::on_demand(window)?;
+        data.startup.get(());
+        data.prepare_history(prefs);
+        Ok(data)
+    }
+
+    pub(crate) fn on_demand(window: HWND) -> io::Result<Self> {
         let mut reader = system_history::Reader::default();
         let history = Loader::start(
             "task-manager-system-history",
@@ -159,14 +166,15 @@ impl PageData {
                 firmware_post_ms: startup::firmware_post_ms(),
             },
         )?;
-        let data = Self {
+        Ok(Self {
             history,
             startup,
             session: sessions::current_session(),
-        };
-        data.startup.get(());
-        data.prepare_history(prefs);
-        Ok(data)
+        })
+    }
+
+    pub(crate) fn release_startup(&self) {
+        self.startup.slot.lock().unwrap().invalidate(true);
     }
 
     pub(super) fn prepare_history(&self, prefs: Preferences) {
@@ -187,6 +195,18 @@ impl PageData {
             }
             _ => {}
         }
+    }
+
+    /// A completed edit has a newer inventory than any in-flight periodic read.
+    pub(crate) fn replace_startup(&self, entries: Arc<[startup::Entry]>) {
+        let mut slot = self.startup.slot.lock().unwrap();
+        let firmware_post_ms = slot.value.as_ref().and_then(|list| list.firmware_post_ms);
+        slot.invalidate(false);
+        slot.value = Some(StartupList {
+            entries,
+            firmware_post_ms,
+        });
+        slot.completed = Some(Instant::now());
     }
 
     pub(crate) fn apply(
